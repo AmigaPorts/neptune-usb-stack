@@ -1,19 +1,19 @@
 /*
  *----------------------------------------------------------------------------
- *                         massstorage class for poseidon
+ *                         massstorage class for Neptune
  *----------------------------------------------------------------------------
- *                   By Chris Hodges <chrisly@platon42.de>
+ * Based on the Poseidon massstorage class by Chris Hodges <chrisly@platon42.de>.
  */
 
 #include "debug.h"
 
 #include "massstorage.class.h"
 
-#include "mounter/mounter.h"   /* MountDrive() — RDB/MBR/GPT/superfloppy/CD */
+#include "mounter/mounter.h"   /* MountDrive() - RDB/MBR/GPT/superfloppy/CD */
 
 #include <stdarg.h>
 
-#define DEF_NAKTIMEOUT  (600)
+#define DEF_NAKTIMEOUT  (300)
 /* Optical drives NAK for many seconds while seeking or spinning up, so they get
    a floor under the configured value (deciseconds, like cdc_NakTimeout). */
 #define MIN_CD_NAKTIMEOUT (150)
@@ -26,7 +26,7 @@ void mounter_log(const char *fmt, ...)
 #ifdef DEBUG
     va_list args;
     va_start(args, fmt);
-    RawDoFmt((CONST_STRPTR) fmt, (APTR) args, (APTR) psd_putch, NULL);
+    RawDoFmt((CONST_STRPTR) fmt, (APTR) args, (APTR) nep_putch, NULL);
     va_end(args);
 #else
     (void) fmt;
@@ -36,7 +36,7 @@ void mounter_log(const char *fmt, ...)
 /* One row per mountable filesystem: where its handler/dostype/control live in
    the per-device chunk, where its DOS name and buffer count live in the per-LUN
    one, and what a fresh install starts from. This is the only place that knows
-   the filesystems apart — the mount recipes, both GUI pages, the config
+   the filesystems apart - the mount recipes, both GUI pages, the config
    defaults and the migration all loop over it, so adding a filesystem (exFAT is
    next) is one entry here plus the config fields it points at.
 
@@ -53,7 +53,12 @@ struct MSFsDesc
     UWORD       fsd_ControlOff;  /* offsetof(struct ClsDevCfg, cdc_*Control)  */
     UWORD       fsd_UnitOff;     /* offsetof(struct ClsUnitCfg, cuc_*FS)      */
     ULONG       fsd_FSFlags;     /* MOUNTFS_* for the recipe                  */
+    UWORD       fsd_StackOff;    /* offsetof(struct ClsDevCfg, cdc_*Stack)    */
+    ULONG       fsd_DefStack;    /* fresh-install handler stack in bytes      */
 };
+
+/* A handler is not started on less stack than this, whatever was typed */
+#define MSFS_MIN_STACK 4096
 
 /* Only the CD splits off by default: a stick keeps landing in one predictable
    UMSD0.. sequence whatever it is formatted with, while a disc gets its own
@@ -64,21 +69,30 @@ static const struct MSFsDesc MSFsTable[MSFS_COUNT] =
     {
         "FAT:", "Select filesystem to use with FAT partitions...", "UMSD", 100,
         offsetof(struct ClsDevCfg, cdc_FATFSName), offsetof(struct ClsDevCfg, cdc_FATDosType),
-        offsetof(struct ClsDevCfg, cdc_FATControl), offsetof(struct ClsUnitCfg, cuc_FatFS), 0
+        offsetof(struct ClsDevCfg, cdc_FATControl), offsetof(struct ClsUnitCfg, cuc_FatFS), 0,
+        offsetof(struct ClsDevCfg, cdc_FATStack), 8192
     },
+    /* NTFileSystem3G is ntfs-3g behind filesysbox.library; 64 KB is the stack
+       recommended for it. With 8 KB the machine went down when an NTFS
+       partition was mounted (2026-10-10). */
     [MSFS_NTFS] =
     {
         "NTFS:", "Select filesystem to use with NTFS partitions...", "UMSD", 100,
         offsetof(struct ClsDevCfg, cdc_NTFSName), offsetof(struct ClsDevCfg, cdc_NTFSDosType),
-        offsetof(struct ClsDevCfg, cdc_NTFSControl), offsetof(struct ClsUnitCfg, cuc_NTFSFS), 0
+        offsetof(struct ClsDevCfg, cdc_NTFSControl), offsetof(struct ClsUnitCfg, cuc_NTFSFS), 0,
+        offsetof(struct ClsDevCfg, cdc_NTFSStack), 65536
     },
     /* exFATFileSystem sizes its own cache and ignores de_NumBuffers (as it does
-       de_MaxTransfer and de_Mask); the buffer count is kept for uniformity. */
+       de_MaxTransfer and de_Mask); the buffer count is kept for uniformity. It
+       is built on filesysbox.library like the NTFS handler and starts from
+       the same stack; it has run with 8 KB, and no figure for it is on
+       record. */
     [MSFS_EXFAT] =
     {
         "exFAT:", "Select filesystem to use with exFAT partitions...", "UMSD", 100,
         offsetof(struct ClsDevCfg, cdc_ExFATName), offsetof(struct ClsDevCfg, cdc_ExFATDosType),
-        offsetof(struct ClsDevCfg, cdc_ExFATControl), offsetof(struct ClsUnitCfg, cuc_ExFATFS), 0
+        offsetof(struct ClsDevCfg, cdc_ExFATControl), offsetof(struct ClsUnitCfg, cuc_ExFATFS), 0,
+        offsetof(struct ClsDevCfg, cdc_ExFATStack), 65536
     },
     /* MOUNTFS_FORCELOAD: CD01 is the dostype every controller ROM with a CD
        filesystem in it has already claimed, and those are ISO9660-only. The
@@ -90,7 +104,8 @@ static const struct MSFsDesc MSFsTable[MSFS_COUNT] =
         "CD/DVD:", "Select filesystem to use with CD/DVD media...", "UCD", 25,
         offsetof(struct ClsDevCfg, cdc_CDFSName), offsetof(struct ClsDevCfg, cdc_CDDosType),
         offsetof(struct ClsDevCfg, cdc_CDControl), offsetof(struct ClsUnitCfg, cuc_CDFS),
-        MOUNTFS_FORCELOAD
+        MOUNTFS_FORCELOAD,
+        offsetof(struct ClsDevCfg, cdc_CDStack), 8192
     },
 };
 
@@ -114,8 +129,13 @@ static inline char *nDevFsControl(struct ClsDevCfg *cdc, ULONG fs)
     return (char *) (((UBYTE *) cdc) + MSFsTable[fs].fsd_ControlOff);
 }
 
+static inline IPTR *nDevFsStack(struct ClsDevCfg *cdc, ULONG fs)
+{
+    return (IPTR *) (((UBYTE *) cdc) + MSFsTable[fs].fsd_StackOff);
+}
+
 /* Seed the per-filesystem mount settings a stored config stopped short of from
-   the FAT slot — which is where the single DOS name and buffer count older
+   the FAT slot - which is where the single DOS name and buffer count older
    versions applied to every filesystem still lives. An upgrade therefore mounts
    exactly as it did before, and only a fresh install (no stored chunk at all)
    sees the table defaults. Per slot, not all-or-nothing: when exFAT appends a
@@ -135,7 +155,8 @@ static void nMigrateUnitFs(struct ClsUnitCfg *cuc, ULONG storedLen)
 /* Fill a mounter filesystem recipe; empty config strings mean "unset". */
 static void nFillMountFS(struct MountFS *fs, ULONG dosType, const char *handler,
                          const char *dosName, const char *control,
-                         ULONG buffers, ULONG maxTransfer, ULONG fsFlags)
+                         ULONG buffers, ULONG maxTransfer, ULONG fsFlags,
+                         ULONG stackSize)
 {
     memset(fs, 0, sizeof(*fs));
     fs->dosType = dosType;
@@ -145,11 +166,12 @@ static void nFillMountFS(struct MountFS *fs, ULONG dosType, const char *handler,
     fs->buffers = buffers;
     fs->maxTransfer = maxTransfer;
     fs->fsFlags = fsFlags;
+    fs->stackSize = stackSize;
 }
 
 /* What the configured CD filesystem is able to cope with, as mounter flags.
-   The only handler known to identify disc formats itself is ODFileSystem —
-   ISO9660 with Joliet and Rock Ridge, plus High Sierra, UDF, HFS and HFS+ —
+   The only handler known to identify disc formats itself is ODFileSystem -
+   ISO9660 with Joliet and Rock Ridge, plus High Sierra, UDF, HFS and HFS+ -
    and it is likewise the only one that exposes audio tracks (as virtual WAV
    files). Everything else, legacy CDFileSystem above all, reads ISO9660 and
    nothing more, so it keeps the conservative PVD gate and never sees an audio
@@ -206,7 +228,7 @@ BOOL nMountDrive(struct NepClassMS *ncm, struct MountResult *stats)
         nFillMountFS(&fs[i], *nDevFsDosType(cdc, i), nDevFsHandler(cdc, i),
                      nUnitFs(cuc, i)->fsc_DOSName, nDevFsControl(cdc, i),
                      nUnitFs(cuc, i)->fsc_Buffers, maxTransfer,
-                     MSFsTable[i].fsd_FSFlags);
+                     MSFsTable[i].fsd_FSFlags, *nDevFsStack(cdc, i));
     }
 
     /* What the configured CD handler can cope with is a property of that handler,
@@ -238,7 +260,7 @@ BOOL nMountDrive(struct NepClassMS *ncm, struct MountResult *stats)
        nothing to add. */
     ncm->ncm_MountDeferred = (result.deferred != 0);
 
-    /* The caller logs the outcome: neither the poseidon base nor libname is in
+    /* The caller logs the outcome: neither the neptune.library base nor libname is in
        scope this early in the file, and the removable task has both. */
     if(stats)
     {
@@ -274,6 +296,11 @@ int libInit(struct NepMSBase * nh)
     struct ClsUnitCfg *cuc = NULL;
     struct NepClassMS *ncm;
     struct NepMSBase *ret = NULL;
+
+    if(nDevNameTaken(DEVNAME))
+    {
+        return FALSE;
+    }
 
     KPRINTF(10, ("libInit nh: 0x%08lx SysBase: 0x%08lx\n", nh, EXEC_BASE_NAME));
 
@@ -369,7 +396,6 @@ int libExpunge(struct NepMSBase * nh)
         KPRINTF(1, ("libExpunge: closelibrary utilitybase 0x%08lx\n",
                     UtilityBase));
 
-        Remove(&nh->nh_Library.lib_Node);
         ncm = (struct NepClassMS *) nh->nh_Units.lh_Head;
         while(ncm->ncm_Unit.unit_MsgPort.mp_Node.ln_Succ)
         {
@@ -388,7 +414,7 @@ int libExpunge(struct NepMSBase * nh)
 
         nh->nh_DevBase->np_Library.lib_OpenCnt--;
         RemDevice((struct Device *) nh->nh_DevBase);
-        KPRINTF(5, ("libExpunge: Unloading done! massstorage.class expunged!\n\n"));
+        KPRINTF(5, ("libExpunge: Unloading done! massstorage.usbclass expunged!\n\n"));
     } else {
         KPRINTF(5, ("libExpunge: Could not expunge, LIBF_DELEXP set!\n"));
         return(FALSE);
@@ -408,7 +434,7 @@ int libExpunge(struct NepMSBase * nh)
 /* /// "usbAttemptInterfaceBinding()" */
 /* Prefer the UAS alternate over a BOT interface when it can actually run:
    SuperSpeed device on a hardware whose HCD does stream rings.  Declining the
-   BOT offer makes psdHubClassScan offer the inactive alternates next — the
+   BOT offer makes psdHubClassScan offer the inactive alternates next - the
    UAS one is then accepted by the normal protocol. */
 static BOOL nPreferUasAlternate(struct Library *ps, struct PsdInterface *pif, struct PsdDevice *pd)
 {
@@ -469,7 +495,7 @@ struct NepClassMS * usbAttemptInterfaceBinding(struct NepMSBase *nh, struct PsdI
     BOOL preferuas = FALSE;
 
     KPRINTF(1, ("nepMSAttemptInterfaceBinding(%08lx)\n", pif));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_Class, &ifclass,
@@ -521,6 +547,92 @@ struct NepClassMS * usbAttemptInterfaceBinding(struct NepMSBase *nh, struct PsdI
 }
 /* \\\ */
 
+/* /// "nVendorQuirks()" */
+/* The hard-coded per-model quirks, as a pure function of the binding's IDs so
+   that a config reload re-applies exactly what bind did. The first set is only
+   a default for the model: a saved per-device record replaces it, like every
+   other default. The second set applies regardless. Neither is subject to
+   PFF_NO_FALLBACK - these are known facts about the hardware, not guesses. */
+static ULONG nVendorQuirks(struct Library *ps, struct NepClassMS *ncm, BOOL announce)
+{
+    ULONG vendid = ncm->ncm_UnitVendorID;
+    ULONG prodid = ncm->ncm_UnitProdID;
+    ULONG pf = 0;
+
+    if(ncm->ncm_UsingDefaultCfg && nIsBulkTransport(ncm->ncm_TPType))
+    {
+        if(vendid == 0x05e3) /* 2.5 HD Wrapper by Eagle Tec */
+        {
+            pf |= PFF_FIX_INQ36|PFF_SIMPLE_SCSI|PFF_DELAY_DATA;
+            if(announce)
+            {
+                psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
+                               "Broken Genesys firmware data phase delay activated. Performance loss!");
+            }
+        }
+        if((vendid == 0x0d7d) && (prodid == 0x1600)) /* HAMA Memory stick */
+        {
+            pf |= PFF_SIMPLE_SCSI;
+        }
+        if(((vendid == 0x04cb) && (prodid == 0x0100)) || /* Fujifilm FinePix 1400Zoom */
+           ((vendid == 0x0204) && (prodid == 0x6025)) || /* Brock's EXIGO Flashstick */
+           ((vendid == 0x0aec) && (prodid == 0x5010))) /* SOYO Multislot Reader */
+        {
+            pf |= PFF_FIX_INQ36;
+        }
+        if(((vendid == 0x0c76) && (prodid == 0x0005)) || /* JetFlash */
+           ((vendid == 0x066f) && (prodid == 0x8000))) /* Aiptek_mp3-310_128MB.txt */
+        {
+            pf |= PFF_NO_RESET;
+        }
+
+        if(((vendid == 0x059b) && (prodid == 0x0031)) || /* ZIP 100 */
+           //((vendid == 0x0aec) && (prodid == 0x5010)) || /* Neodio CF-Reader */
+           ((vendid == 0x058f) && (prodid == 0x9380)) || /* guido's stick */
+           ((vendid == 0x3579) && (prodid == 0x6901)))
+           //((vendid == 0x07c4) && (prodid == 0xb00b)))   /* USB Memory Stick */
+        {
+            pf |= PFF_SINGLE_LUN;
+        }
+        if(pf && announce)
+        {
+            psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
+                           "Preconfig patchflags 0x%04lx", pf);
+        }
+    }
+
+    if((vendid == 0x090a) && (prodid == 0x1100))
+    {
+        pf |= PFF_CLEAR_EP;
+        if(announce)
+        {
+            psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Enabling clear endpoint halt mode for this device!");
+        }
+    }
+    if(vendid == 0x07b4) /* Olympus C-xx */
+    {
+        pf |= PFF_CSS_BROKEN;
+        if(announce)
+        {
+            psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Workaround for broken Olympus cameras enabled.");
+        }
+    }
+    if(vendid == 0x067b) /* Prolific */
+    {
+        pf |= PFF_CSS_BROKEN;
+        if(announce)
+        {
+            psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Workaround for broken Prolific signature enabled.");
+        }
+    }
+    if((vendid == 0x0c76) && (prodid == 0x0005))
+    {
+        pf |= PFF_FIX_INQ36|PFF_FAKE_INQUIRY|PFF_MODE_XLATE;
+    }
+    return(pf);
+}
+/* \\\ */
+
 /* /// "usbForceInterfaceBinding()" */
 struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInterface *pif)
 {
@@ -551,7 +663,6 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
     UWORD lunnum;
     LONG ioerr;
     LONG retry;
-    ULONG patchflags = 0;
     BOOL delayedstore = FALSE;
 
     KPRINTF(1, ("nepMSForceInterfaceBinding(%08lx)\n", pif));
@@ -559,7 +670,7 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
     {
         return(NULL);
     }
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_Class, &ifclass,
@@ -594,44 +705,6 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
             subclass = MS_SCSI_SUBCLASS;
         }
 
-        if(nIsBulkTransport(proto))
-        {
-            if(vendid == 0x05e3) /* 2.5 HD Wrapper by Eagle Tec */
-            {
-                patchflags |= PFF_FIX_INQ36|PFF_SIMPLE_SCSI|PFF_DELAY_DATA;
-                psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               "Broken Genesys firmware data phase delay activated. Performance loss!");
-            }
-            if((vendid == 0x0d7d) && (prodid == 0x1600)) /* HAMA Memory stick */
-            {
-                patchflags |= PFF_SIMPLE_SCSI;
-            }
-            if(((vendid == 0x04cb) && (prodid == 0x0100)) || /* Fujifilm FinePix 1400Zoom */
-               ((vendid == 0x0204) && (prodid == 0x6025)) || /* Brock's EXIGO Flashstick */
-               ((vendid == 0x0aec) && (prodid == 0x5010))) /* SOYO Multislot Reader */
-            {
-                patchflags |= PFF_FIX_INQ36;
-            }
-            if(((vendid == 0x0c76) && (prodid == 0x0005)) || /* JetFlash */
-               ((vendid == 0x066f) && (prodid == 0x8000))) /* Aiptek_mp3-310_128MB.txt */
-            {
-                patchflags |= PFF_NO_RESET;
-            }
-
-            if(((vendid == 0x059b) && (prodid == 0x0031)) || /* ZIP 100 */
-               //((vendid == 0x0aec) && (prodid == 0x5010)) || /* Neodio CF-Reader */
-               ((vendid == 0x058f) && (prodid == 0x9380)) || /* guido's stick */
-               ((vendid == 0x3579) && (prodid == 0x6901)))
-               //((vendid == 0x07c4) && (prodid == 0xb00b)))   /* USB Memory Stick */
-            {
-                patchflags |= PFF_SINGLE_LUN;
-            }
-            if(patchflags)
-            {
-                psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               "Preconfig patchflags 0x%04lx", patchflags);
-            }
-        }
         lunnum = 0;
         while(lunnum <= maxlun)
         {
@@ -657,7 +730,7 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
             if(!unitfound)
             {
                 /* as units are freed in the expunge-vector, the memory is
-                   outside the scope of the poseidon library */
+                   outside the scope of neptune.library */
                 if(!(ncm = AllocVec(sizeof(struct NepClassMS), MEMF_PUBLIC|MEMF_CLEAR)))
                 {
                     Permit();
@@ -730,34 +803,10 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
             }
             ncm->ncm_UnitLUN0 = firstncm;
 
-            nLoadBindingConfig(ncm);
-            if(ncm->ncm_UsingDefaultCfg)
-            {
-                ncm->ncm_CDC->cdc_PatchFlags |= nh->nh_DummyNCM.ncm_CDC->cdc_PatchFlags;
-            } else {
-                patchflags = 0; // specific flags override defaults, ALL defaults.
-            }
-
-            patchflags |= ncm->ncm_CDC->cdc_PatchFlags;
-            if((vendid == 0x090a) && (prodid == 0x1100))
-            {
-                patchflags |= PFF_CLEAR_EP;
-                psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Enabling clear endpoint halt mode for this device!");
-            }
-            if(vendid == 0x07b4) /* Olympus C-xx */
-            {
-                patchflags |= PFF_CSS_BROKEN;
-                psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Workaround for broken Olympus cameras enabled.");
-            }
-            if(vendid == 0x067b) /* Prolific */
-            {
-                patchflags |= PFF_CSS_BROKEN;
-                psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Workaround for broken Prolific signature enabled.");
-            }
-            if((vendid == 0x0c76) && (prodid == 0x0005))
-            {
-                patchflags |= PFF_FIX_INQ36|PFF_FAKE_INQUIRY|PFF_MODE_XLATE;
-            }
+            /* class defaults, then the device's own record, then the
+               per-model quirks - the same merge every later reload does */
+            nLoadBindingConfig(ncm, lunnum == 0);
+            ncm->ncm_FallbackAdvised = 0;
 
             // do this for the first LUN only
             if(lunnum == 0)
@@ -852,7 +901,7 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
                         }
                     }
 
-                    if((!(patchflags & PFF_SINGLE_LUN)) && (proto != MS_PROTO_UAS))
+                    if((!(ncm->ncm_CDC->cdc_PatchFlags & PFF_SINGLE_LUN)) && (proto != MS_PROTO_UAS))
                     {
                         retry = 3;
                         maxlun = 0;
@@ -883,13 +932,8 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
                         } while(--retry);
                         if(ioerr)
                         {
-                            if((!(patchflags & PFF_NO_FALLBACK)) && (!(patchflags & PFF_SINGLE_LUN)))
-                            {
-                                patchflags |= PFF_SINGLE_LUN;
-                                psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                                               "Fallback: Enabling SingleLUN.");
-                                delayedstore = TRUE;
-                            }
+                            /* stored below, once out of Forbid */
+                            delayedstore = nTryFallback(ps, ncm, PFF_SINGLE_LUN, "Single LUN", TRUE, RETURN_WARN);
                         }
                         if(maxlun > 7)
                         {
@@ -922,16 +966,14 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
                 }
                 ncm->ncm_UnitNo = unitno;
             }
-            ncm->ncm_CDC->cdc_PatchFlags = patchflags;
             Permit();
 
             if(delayedstore)
             {
-                ncm->ncm_Base = ps;
-                nStoreConfig(ncm);
+                nStoreConfig(ps, ncm);
                 delayedstore = FALSE;
             }
-            psdSafeRawDoFmt(buf, 64, "massstorage.class<%08lx,%ld>", ncm, lunnum);
+            psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx,%ld>", ncm, lunnum);
             ncm->ncm_ReadySignal = SIGB_SINGLE;
             ncm->ncm_ReadySigTask = FindTask(NULL);
             SetSignal(0, SIGF_SINGLE);
@@ -944,8 +986,7 @@ struct NepClassMS * usbForceInterfaceBinding(struct NepMSBase *nh, struct PsdInt
                     //ncm->ncm_ReadySigTask = NULL;
                     //FreeSignal(ncm->ncm_ReadySignal);
                     psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                   psdTxt("Mounted '%s' LUN %ld as %s unit %ld.",
-                                   "MSD '%s' LUN %ld available through %s unit %ld!"),
+                                   "Mounted '%s' LUN %ld as %s unit %ld.",
                                    devname, lunnum, nh->nh_DevBase->np_Library.lib_Node.ln_Name,
                                    ncm->ncm_UnitNo);
                     //lunnum++;
@@ -981,7 +1022,7 @@ void usbReleaseInterfaceBinding(struct NepMSBase *nh, struct NepClassMS *ncm)
     struct NepClassMS *ncmhead;
 
     KPRINTF(1, ("nepMSReleaseInterfaceBinding(%08lx)\n", ncm));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         if(ncm->ncm_GUITask)
@@ -1014,7 +1055,7 @@ void usbReleaseInterfaceBinding(struct NepMSBase *nh, struct NepClassMS *ncm)
             }
         }
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("'%s' retreated, pitiful coward."),
+                       NEP_RELEASED_TXT,
                        devname);
         CloseLibrary(ps);
     }
@@ -1120,13 +1161,7 @@ IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struc
             return(nOpenBindingCfgWindow(nh, (struct NepClassMS *) methoddata[0]));
 
         case UCM_ConfigChangedEvent:
-            nLoadClassConfig(nh);
-            Forbid();
-            MS_FOREACH_UNIT(nh, ncm)
-            {
-                nLoadBindingConfig(ncm);
-            }
-            Permit();
+            nReapplyConfig(nh);
             return(TRUE);
 
         case UCM_AttemptSuspendDevice:
@@ -1135,9 +1170,10 @@ IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struc
                refuse-while-streaming): SET_SUSPEND(1) would park the rings
                under them.  ncm_CmdBusy = sync funnel depth, UAS tags = the
                async QD>1 engine, XFerLock = a sibling LUN mid-command.
-               Queued-but-unstarted IO is fine - psdDoPipe auto-resumes.
-               The tiny agree-to-park window that remains is bounded by the
-               HCD (aborts complete on suspended endpoints). */
+               Queued-but-unstarted IO is fine - psdDoPipe auto-resumes,
+               and a command that starts after this answer either calls
+               the suspend off or wakes the device the moment it is
+               parked (neptune.library pTransferBegin). */
             if(ncm->ncm_CmdBusy || !nUasTagsIdle(ncm))
             {
                 return(FALSE);
@@ -1156,7 +1192,7 @@ IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struc
         case UCM_AttemptResumeDevice:
             ncm = (struct NepClassMS *) methoddata[0];
             ncm->ncm_Running = TRUE;
-            Signal(ncm->ncm_Task, (1L<<ncm->ncm_TaskMsgPort->mp_SigBit));
+            nWakeUnitTask(ncm);
             return(TRUE);
 
         case UCM_SafeEject:
@@ -1205,7 +1241,7 @@ BOOL nLoadClassConfig(struct NepMSBase *nh)
     {
         return(FALSE);
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -1229,6 +1265,10 @@ BOOL nLoadClassConfig(struct NepMSBase *nh)
     strcpy(cdc->cdc_NTFSName, "L:NTFileSystem3G");
     cdc->cdc_ExFATDosType = 0x46415458;                /* FATX */
     strcpy(cdc->cdc_ExFATName, "L:exFATFileSystem");
+    for(ULONG fs = 0; fs < MSFS_COUNT; fs++)
+    {
+        *nDevFsStack(cdc, fs) = MSFsTable[fs].fsd_DefStack;
+    }
 
     cuc = ncm->ncm_CUC;
     cuc->cuc_ChunkID = AROS_LONG2BE(MAKE_ID('L','U','N','0'));
@@ -1275,7 +1315,10 @@ BOOL nLoadClassConfig(struct NepMSBase *nh)
 /* \\\ */
 
 /* /// "nLoadBindingConfig()" */
-BOOL nLoadBindingConfig(struct NepClassMS *ncm)
+/* Class defaults, overlaid by the device's own record, plus the per-model
+   quirks. Bind and every reload go through here, so the effective flag set is
+   the same both times. announce logs the per-model quirks (bind only). */
+BOOL nLoadBindingConfig(struct NepClassMS *ncm, BOOL announce)
 {
     struct NepMSBase *nh = ncm->ncm_ClsBase;
     struct Library *ps;
@@ -1294,7 +1337,7 @@ BOOL nLoadBindingConfig(struct NepClassMS *ncm)
     ncm->ncm_CUC->cuc_ChunkID = AROS_LONG2BE(MAKE_ID('L','U','N','0')+ncm->ncm_UnitLUN);
     ncm->ncm_UsingDefaultCfg = TRUE;
 
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -1324,8 +1367,118 @@ BOOL nLoadBindingConfig(struct NepClassMS *ncm)
         }
     }
     Permit();
+    ncm->ncm_CDC->cdc_PatchFlags |= nVendorQuirks(ps, ncm, announce);
     CloseLibrary(ps);
     return(FALSE);
+}
+/* \\\ */
+
+/* /// "nReapplyConfig()" */
+/* Re-read the prefs into every live unit after a config change. Each unit
+   task re-arms its own pipes (see ncm_ApplyNak); touching them from here
+   would race nFreeMS(). Whatever bind latched stays as it is: UAS queue depth,
+   startup delay, unit number, and the mounts. */
+void nReapplyConfig(struct NepMSBase *nh)
+{
+    struct NepClassMS *ncm;
+
+    nLoadClassConfig(nh);
+    Forbid();
+    MS_FOREACH_UNIT(nh, ncm)
+    {
+        nLoadBindingConfig(ncm, FALSE);
+        /* set even with no task up: the main loop looks before its first Wait */
+        ncm->ncm_ApplyNak = TRUE;
+        nWakeUnitTask(ncm);
+    }
+    Permit();
+}
+/* \\\ */
+
+/* /// "nStoreConfig()" */
+/* ps is the caller's own neptune.library base: bind, the unit task and the GUI task
+   all store through here. */
+BOOL nStoreConfig(struct Library *ps, struct NepClassMS *ncm)
+{
+    APTR pic;
+    struct NepClassMS *cncm;
+    if(ncm->ncm_Interface)
+    {
+        /* The ROM stack binds before DOS exists, so no prefs have been read
+           yet and cdc_* holds the hard-coded defaults. Storing now would
+           freeze those into a per-device record that shadows the real class
+           defaults from then on. psdReadCfg() usually discards it when the
+           prefs arrive, but on a machine that never loads them the next
+           NeptuneUSB Save would commit it for good. */
+        IPTR cfgread = FALSE;
+        psdGetAttrs(PGA_STACK, NULL, PA_ConfigRead, &cfgread, TAG_END);
+        if(!cfgread)
+        {
+            return(FALSE);
+        }
+        pic = psdGetUsbDevCfg(libname, ncm->ncm_DevIDString, ncm->ncm_IfIDString);
+        if(!pic)
+        {
+            psdSetUsbDevCfg(libname, ncm->ncm_DevIDString, ncm->ncm_IfIDString, NULL);
+            pic = psdGetUsbDevCfg(libname, ncm->ncm_DevIDString, ncm->ncm_IfIDString);
+        }
+        if(pic)
+        {
+            psdAddCfgEntry(pic, ncm->ncm_CDC);
+            cncm = ncm;
+            while(((struct Node *) cncm)->ln_Succ)
+            {
+                if(cncm->ncm_UnitLUN0 != ncm)
+                {
+                    break;
+                }
+                psdAddCfgEntry(pic, cncm->ncm_CUC);
+                cncm = (struct NepClassMS *) ((struct Node *) cncm)->ln_Succ;
+            }
+            return(TRUE);
+        }
+    } else {
+        return(TRUE);
+    }
+    return(FALSE);
+}
+/* \\\ */
+
+/* /// "nTryFallback()" */
+/* The one gate for a learned quirk: set (or, with !enable, clear) flag in the
+   binding's patch flags. Returns TRUE only if the flag actually changed, so
+   the caller can do its own follow-up - persisting it, normally through
+   nApplyFallback(). With PFF_NO_FALLBACK the change is refused and the log
+   names the switch the device seems to want instead. name is the switch's GUI
+   label. The hard-coded per-model quirks are not learned and do not come
+   through here (see nVendorQuirks). ps is the caller's own neptune.library base. */
+BOOL nTryFallback(struct Library *ps, struct NepClassMS *ncm, ULONG flag,
+                  CONST_STRPTR name, BOOL enable, LONG rc)
+{
+    ULONG pf = ncm->ncm_CDC->cdc_PatchFlags;
+
+    if(enable ? (pf & flag) : !(pf & flag))
+    {
+        return(FALSE);
+    }
+    if(pf & PFF_NO_FALLBACK)
+    {
+        /* once per binding: some callers sit on the per-IO path */
+        if(!(ncm->ncm_FallbackAdvised & flag))
+        {
+            ncm->ncm_FallbackAdvised |= flag;
+            psdAddErrorMsg(rc, (STRPTR) libname,
+                           enable ? "\"%s\" is probably needed for this device. Please check this."
+                                  : "\"%s\" is probably enabled incorrectly for this device. Please check this.",
+                           (STRPTR) name);
+        }
+        return(FALSE);
+    }
+    ncm->ncm_CDC->cdc_PatchFlags = enable ? (pf | flag) : (pf & ~flag);
+    psdAddErrorMsg(rc, (STRPTR) libname,
+                   enable ? "Fallback: Enabling %s." : "Fallback: Disabling %s.",
+                   (STRPTR) name);
+    return(TRUE);
 }
 /* \\\ */
 
@@ -1334,7 +1487,7 @@ LONG nOpenBindingCfgWindow(struct NepMSBase *nh, struct NepClassMS *ncm)
 {
     struct Library *ps;
     KPRINTF(10, ("Opening GUI...\n"));
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -1500,13 +1653,7 @@ void nMSTask()
             nLockXFer(ncm);
             if(nBulkReset(ncm))
             {
-                if((!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK)) && (!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_RESET)))
-                {
-                    ncm->ncm_CDC->cdc_PatchFlags |= PFF_NO_RESET;
-                    psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                                   "Fallback: Enabling No Reset.");
-                    nStoreConfig(ncm);
-                }
+                nApplyFallback(ncm, PFF_NO_RESET, "No Initial Reset", TRUE, RETURN_WARN);
             }
             nUnlockXFer(ncm);
         }
@@ -1564,20 +1711,18 @@ void nMSTask()
                 // assume 2048 byte blocks
                 ncm->ncm_BlockSize = 2048;
                 ncm->ncm_BlockShift = 11;
-                /* Raise a too-short timeout to the floor, never lower a longer
-                   one. A configured zero means NAK timeouts are switched off -
-                   leave that alone. The stored config is deliberately not
-                   touched: the default is already above the floor, so getting
-                   here means the value was set on purpose, and nStoreConfig()
-                   would write back the whole chunk. */
-                if(ncm->ncm_CDC->cdc_NakTimeout &&
-                   (ncm->ncm_CDC->cdc_NakTimeout < MIN_CD_NAKTIMEOUT))
+                /* The stored config is deliberately not touched: the default
+                   is already above the floor, so getting here means the value
+                   was set on purpose, and nStoreConfig() would write back the
+                   whole chunk. */
+                ULONG nakms = nNakTimeoutMs(ncm);
+                if(nakms != ncm->ncm_CDC->cdc_NakTimeout*100)
                 {
                     psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
                                    "Raising NAK Timeout to %ld seconds for CD/DVD drives (configured %ld00ms).",
                                    (ULONG) (MIN_CD_NAKTIMEOUT/10),
                                    (ULONG) ncm->ncm_CDC->cdc_NakTimeout);
-                    nApplyNakTimeout(ncm, MIN_CD_NAKTIMEOUT*100);
+                    nApplyNakTimeout(ncm, nakms);
                 }
             }
 
@@ -1621,6 +1766,12 @@ void nMSTask()
 
         do
         {
+            if(ncm->ncm_ApplyNak)
+            {
+                /* nReapplyConfig() reloaded the config under us */
+                ncm->ncm_ApplyNak = FALSE;
+                nApplyNakTimeout(ncm, nNakTimeoutMs(ncm));
+            }
             if(ncm->ncm_Removable || ncm->ncm_ForceRTCheck)
             {
                 nStartRemovableTask(ps, ncm->ncm_ClsBase);
@@ -1765,12 +1916,16 @@ void nMSTask()
         /* Device ejected */
         ncm->ncm_UnitReady = FALSE;
         ncm->ncm_ChangeCount++;
+        /* the filesystems add and take away their requests under Forbid()
+           (devBeginIO), each from its own task */
+        Forbid();
         ioreq = (struct IOStdReq *) ncm->ncm_DCInts.lh_Head;
         while(((struct Node *) ioreq)->ln_Succ)
         {
             Cause(ioreq->io_Data);
             ioreq = (struct IOStdReq *) ((struct Node *) ioreq)->ln_Succ;
         }
+        Permit();
         if(!ncm->ncm_Removable)
         {
             nStartRemovableTask(ps, ncm->ncm_ClsBase);
@@ -1778,6 +1933,69 @@ void nMSTask()
         KPRINTF(20, ("Going down the river!\n"));
         nFreeMS(ncm);
     }
+}
+/* \\\ */
+
+/* /// "Unit task ports" */
+/* The unit task has two ports, and each is the wake-up for one loop.
+   Other tasks raise a port's signal only through nWakeUnitTask()/nWakeTransport();
+   the task itself arms and retires the ports only through
+   the two helpers below them. */
+
+/* Raise a port's signal without sending it a message. Callers hold Forbid. */
+static void nPokePort(struct MsgPort *mp)
+{
+    if(mp && mp->mp_SigTask)
+    {
+        Signal(mp->mp_SigTask, 1UL<<mp->mp_SigBit);
+    }
+}
+
+/* A flag the main loop services has changed: ncm_ApplyNak, ncm_ForceRTCheck,
+   ncm_Running. Only the main loop waits on the unit port, so this wake-up
+   cannot be swallowed by a wait further down. */
+void nWakeUnitTask(struct NepClassMS *ncm)
+{
+    Forbid();
+    nPokePort(&ncm->ncm_Unit.unit_MsgPort);
+    Permit();
+}
+
+/* The UAS engine pump has work that no pipe reply announces: ut_AbortReq.
+   Everything that waits on the task port pumps the engine afterwards, or is
+   psdWaitPipe(), which puts the signal back. */
+void nWakeTransport(struct NepClassMS *ncm)
+{
+    Forbid();
+    nPokePort(ncm->ncm_TaskMsgPort);
+    Permit();
+}
+
+/* Shut the unit port: no more signals, and the bit goes back if this task
+   armed it. Safe on a port that never was armed (a bind that failed early). */
+static void nDisarmUnitPort(struct NepClassMS *ncm)
+{
+    struct MsgPort *mp = &ncm->ncm_Unit.unit_MsgPort;
+
+    Forbid();
+    mp->mp_Flags = PA_IGNORE;
+    if(mp->mp_SigTask)
+    {
+        mp->mp_SigTask = NULL;
+        FreeSignal((LONG) mp->mp_SigBit);
+    }
+    Permit();
+}
+
+/* The pointer is cleared before the port goes, so nWakeTransport() never
+   sees a dead one. Every pipe on it must have been freed already. */
+static void nDeleteTaskPort(struct NepClassMS *ncm)
+{
+    Forbid();
+    struct MsgPort *mp = ncm->ncm_TaskMsgPort;
+    ncm->ncm_TaskMsgPort = NULL;
+    Permit();
+    DeleteMsgPort(mp); /* NULL for no action */
 }
 /* \\\ */
 
@@ -1793,7 +2011,7 @@ struct NepClassMS * nAllocMS(void)
     ncm->ncm_UasQueueDepth = 0;
     do
     {
-        if(!(ncm->ncm_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+        if(!(ncm->ncm_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
         {
             Alert(AG_OpenLib | AO_Unknown);
             break;
@@ -1829,8 +2047,10 @@ struct NepClassMS * nAllocMS(void)
         {
             psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname, "INT endpoint missing!");
             break;
-        } else if(ncm->ncm_EPOut) {
-            psdGetAttrs(PGA_ENDPOINT, ncm->ncm_EPOut,
+        }
+        if(ncm->ncm_EPInt)
+        {
+            psdGetAttrs(PGA_ENDPOINT, ncm->ncm_EPInt,
                         EA_EndpointNum, &epnum,
                         TAG_END);
             ncm->ncm_EPIntNum = epnum;
@@ -1879,7 +2099,7 @@ struct NepClassMS * nAllocMS(void)
             if((ncm->ncm_EP0Pipe = psdAllocPipe(ncm->ncm_Device, ncm->ncm_TaskMsgPort, NULL)))
             {
                 /* UAS runs on a non-default interface alternate. Activate it
-                   here — before the stream setup and INQUIRY below — so its SS
+                   here - before the stream setup and INQUIRY below - so its SS
                    bulk endpoints (and their stream capability) are live in the
                    HCD. The enumerator switches the accepted alternate too, but
                    only after this bind task has run, which is too late. */
@@ -1891,8 +2111,7 @@ struct NepClassMS * nAllocMS(void)
                         psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
                                        "Could not switch to the UAS interface alternate!");
                         psdFreePipe(ncm->ncm_EP0Pipe);
-                        DeleteMsgPort(ncm->ncm_TaskMsgPort);
-                        goto alloc_fail;
+                        break;
                     }
                     KPRINTF(10, ("UAS alt switch done\n"));
                 }
@@ -1907,11 +2126,10 @@ struct NepClassMS * nAllocMS(void)
                                 psdFreePipe(ncm->ncm_EPInPipe);
                                 psdFreePipe(ncm->ncm_EPOutPipe);
                                 psdFreePipe(ncm->ncm_EP0Pipe);
-                                DeleteMsgPort(ncm->ncm_TaskMsgPort);
-                                goto alloc_fail;
+                                break;
                             }
                         }
-                        nApplyNakTimeout(ncm, ncm->ncm_CDC->cdc_NakTimeout*100);
+                        nApplyNakTimeout(ncm, nNakTimeoutMs(ncm));
                         psdSetAttrs(PGA_PIPE, ncm->ncm_EPOutPipe,
                                     PPA_NoShortPackets, TRUE,
                                     TAG_END);
@@ -1934,8 +2152,7 @@ struct NepClassMS * nAllocMS(void)
                                 psdFreePipe(ncm->ncm_EPInPipe);
                                 psdFreePipe(ncm->ncm_EPOutPipe);
                                 psdFreePipe(ncm->ncm_EP0Pipe);
-                                DeleteMsgPort(ncm->ncm_TaskMsgPort);
-                                goto alloc_fail;
+                                break;
                             }
                             KPRINTF(10, ("UAS tag engine up, QD %ld\n", (ULONG) ncm->ncm_UasQueueDepth));
                         }
@@ -1943,7 +2160,7 @@ struct NepClassMS * nAllocMS(void)
                         {
                             if((ncm->ncm_EPIntPipe = psdAllocPipe(ncm->ncm_Device, ncm->ncm_TaskMsgPort, ncm->ncm_EPInt)))
                             {
-                                nSetNakTimeout(ncm, ncm->ncm_EPIntPipe, ncm->ncm_CDC->cdc_NakTimeout*100);
+                                nSetNakTimeout(ncm, ncm->ncm_EPIntPipe, nNakTimeoutMs(ncm));
                                 ncm->ncm_Task = thistask;
                                 return(ncm);
                             }
@@ -1958,20 +2175,17 @@ struct NepClassMS * nAllocMS(void)
                 }
                 psdFreePipe(ncm->ncm_EP0Pipe);
             }
-            DeleteMsgPort(ncm->ncm_TaskMsgPort);
         }
-alloc_fail:
-        FreeSignal((LONG) ncm->ncm_Unit.unit_MsgPort.mp_SigBit);
     } while(FALSE);
+    /* every way out of the loop has freed its pipes */
+    nDeleteTaskPort(ncm);
     CloseLibrary(ncm->ncm_Base);
     Forbid();
     /* Failed bind: the unit stays linked in nh_Units for a later rebind, so
        leave it in the same shut state nFreeMS() leaves behind - deny requests
-       and disarm the port, whose signal bit was just freed and whose sig task
-       is about to die. */
+       and disarm the port, whose sig task is about to die. */
     ncm->ncm_DenyRequests = TRUE;
-    ncm->ncm_Unit.unit_MsgPort.mp_Flags = PA_IGNORE;
-    ncm->ncm_Unit.unit_MsgPort.mp_SigTask = NULL;
+    nDisarmUnitPort(ncm);
     ncm->ncm_Task = NULL;
     if(ncm->ncm_ReadySigTask)
     {
@@ -1987,9 +2201,7 @@ void nFreeMS(struct NepClassMS *ncm)
     struct IOStdReq *ioreq;
     /* Disable the message port, messages may still be queued */
     Forbid();
-    ncm->ncm_Unit.unit_MsgPort.mp_Flags = PA_IGNORE;
-    ncm->ncm_Unit.unit_MsgPort.mp_SigTask = NULL;
-    FreeSignal((LONG) ncm->ncm_Unit.unit_MsgPort.mp_SigBit);
+    nDisarmUnitPort(ncm);
     // get rid of all messages that still have appeared here
     while((ioreq = (struct IOStdReq *) GetMsg(&ncm->ncm_Unit.unit_MsgPort)))
     {
@@ -2017,7 +2229,7 @@ void nFreeMS(struct NepClassMS *ncm)
     ncm->ncm_EPInPipe = NULL;
     ncm->ncm_EPOutPipe = NULL;
     ncm->ncm_EP0Pipe = NULL;
-    DeleteMsgPort(ncm->ncm_TaskMsgPort);
+    nDeleteTaskPort(ncm);
 
     psdFreeVec(ncm->ncm_OneBlock);
     ncm->ncm_OneBlock = NULL;
@@ -2069,19 +2281,15 @@ UBYTE * nGetModePage(struct NepClassMS *ncm, UBYTE page)
                            "SCSI_MODE_SENSE(0x%02lx) failed: %ld",
                            page, ioerr);
         }
-        if((!(pf & PFF_NO_FALLBACK)) && (!(pf & PFF_MODE_XLATE)) && (ioerr == HFERR_Phase))
+        if(ioerr == HFERR_Phase)
         {
-            ncm->ncm_CDC->cdc_PatchFlags |= PFF_MODE_XLATE;
-            psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                           "Fallback: Enabling CMD6->CMD10.");
-            nStoreConfig(ncm);
-        }
-        else if((!(pf & PFF_NO_FALLBACK)) && (pf & PFF_MODE_XLATE) && (!(pf & PFF_SIMPLE_SCSI)) && (ioerr == HFERR_Phase))
-        {
-            ncm->ncm_CDC->cdc_PatchFlags |= PFF_SIMPLE_SCSI;
-            psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                           "Fallback: Enabling Simple SCSI.");
-            nStoreConfig(ncm);
+            /* a ladder: 10-byte CDBs first, the command whitelist after */
+            if(!(pf & PFF_MODE_XLATE))
+            {
+                nApplyFallback(ncm, PFF_MODE_XLATE, "Translate CMD6->CMD10", TRUE, RETURN_WARN);
+            } else {
+                nApplyFallback(ncm, PFF_SIMPLE_SCSI, "Simple SCSI", TRUE, RETURN_WARN);
+            }
         }
         return(NULL);
     }
@@ -2154,7 +2362,10 @@ LONG nGetBlockSize(struct NepClassMS *ncm)
     scsicmd.scsi_Length = 8;
     scsicmd.scsi_Command = cmd10;
     scsicmd.scsi_CmdLength = 10;
-    scsicmd.scsi_Flags = SCSIF_READ|SCSIF_AUTOSENSE;
+    /* Autoretry: a device coming out of reset answers the first command that
+       reaches it with a unit attention, and the capacity can be that command.
+       That is an "ask me again", not a failure. */
+    scsicmd.scsi_Flags = SCSIF_READ|SCSIF_AUTOSENSE|0x80;
     scsicmd.scsi_SenseData = sensedata;
     scsicmd.scsi_SenseLength = 18;
     cmd10[0] = SCSI_DA_READ_CAPACITY;
@@ -2177,6 +2388,9 @@ LONG nGetBlockSize(struct NepClassMS *ncm)
             ncm->ncm_Geometry.dg_SectorSize = ncm->ncm_BlockSize = 512;
             ncm->ncm_BlockShift = 9;
         }
+        /* Do not keep a stale sector count: nFakeGeometry() would build a
+           volume out of it. Zero sectors means no usable medium. */
+        ncm->ncm_Geometry.dg_TotalSectors = 0;
     } else {
         ncm->ncm_Geometry.dg_SectorSize = ncm->ncm_BlockSize = AROS_BE2LONG(capacity[1]);
         ncm->ncm_BlockShift = 0;
@@ -2191,6 +2405,16 @@ LONG nGetBlockSize(struct NepClassMS *ncm)
 /* \\\ */
 
 /* /// "nFakeGeometry()" */
+/* Invent a cylinder/head/sector geometry for a device that has none worth
+   using. The product has to be exactly dg_TotalSectors: partitioning works in
+   whole cylinders, so a smaller product loses the tail of the disk and a
+   larger one claims blocks that are not there. Hence the prime factorisation -
+   the factors are dealt out to sectors per track and heads until those look
+   conventional, and whatever is left becomes the cylinder count.
+
+   A count that will not factor is taken as the off-by-one READ CAPACITY bug
+   (total blocks reported instead of the last block): real media never has a
+   prime number of blocks. Fix Capacity is flipped and the count retried. */
 void nFakeGeometry(struct NepClassMS *ncm, struct DriveGeometry *tddg)
 {
     UWORD cnt;
@@ -2245,6 +2469,18 @@ void nFakeGeometry(struct NepClassMS *ncm, struct DriveGeometry *tddg)
             KPRINTF(10, ("remblks = %ld, curprime=%ld\n", remblks, curprime));
             if(remblks % curprime)
             {
+                /* NOTE: this test is inverted. "No divisor up to the square
+                   root, so the rest is prime" is remblks < curprimesq; as
+                   written the search gives up the first time a prime does not
+                   divide a still-large remainder. In effect only 2s and 3s
+                   are factored out, the rest is lumped into the cylinders, and
+                   PrimeTable goes unused. It also makes the "prime number"
+                   verdict below fire for any odd count that is not a multiple
+                   of 3, so that heuristic is really "odd means off by one".
+                   Left alone on purpose: correcting it changes the geometry
+                   reported for disks whose count has factors such as 5 or 7,
+                   and with it the cylinder boundaries of anything already
+                   partitioned on the old one. */
                 if(remblks >= curprimesq)
                 {
                     // it's a prime!
@@ -2293,29 +2529,15 @@ void nFakeGeometry(struct NepClassMS *ncm, struct DriveGeometry *tddg)
         psdAddErrorMsg(RETURN_WARN, (STRPTR) libname, "FakeGeometry: Total number of blocks is a prime number!");
         if(ncm->ncm_CDC->cdc_PatchFlags & PFF_FIX_CAPACITY)
         {
-            if(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK)
+            if(!nApplyFallback(ncm, PFF_FIX_CAPACITY, "Fix Capacity", FALSE, RETURN_ERROR))
             {
-                psdAddErrorMsg(RETURN_ERROR, (STRPTR) libname,
-                               "This is probably due to the Fix Capacity switch being enabled incorrectly. Please check this.");
                 return;
-            } else {
-                ncm->ncm_CDC->cdc_PatchFlags &= ~PFF_FIX_CAPACITY;
-                psdAddErrorMsg(RETURN_ERROR, (STRPTR) libname,
-                               "Fallback: Disabling Fix Capacity.");
-                nStoreConfig(ncm);
-                remblks = ++tddg->dg_TotalSectors;
             }
+            remblks = ++tddg->dg_TotalSectors;
         } else {
-            if(!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK))
-            {
-                ncm->ncm_CDC->cdc_PatchFlags |= PFF_FIX_CAPACITY;
-                psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                              "Fallback: Enabling Fix Capacity.");
-                nStoreConfig(ncm);
-            } else {
-                psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                              "Assuming Fix Capacity bug (total blocks instead of last block)!");
-            }
+            /* assume the off-by-one either way; No Fallback only stops it
+               from being remembered */
+            nApplyFallback(ncm, PFF_FIX_CAPACITY, "Fix Capacity", TRUE, RETURN_WARN);
             remblks = --tddg->dg_TotalSectors;
         }
     } while(TRUE);
@@ -2446,7 +2668,7 @@ LONG nGetGeometry(struct NepClassMS *ncm, struct IOStdReq *ioreq)
     scsicmd.scsi_Length = sizeof(capacitydata);
     scsicmd.scsi_Command = cmd10;
     scsicmd.scsi_CmdLength = 10;
-    scsicmd.scsi_Flags = SCSIF_READ|SCSIF_AUTOSENSE;
+    scsicmd.scsi_Flags = SCSIF_READ|SCSIF_AUTOSENSE|0x80; /* autoretry, as in nGetBlockSize() */
     scsicmd.scsi_SenseData = sensedata;
     scsicmd.scsi_SenseLength = 18;
     cmd10[0] = SCSI_DA_READ_CAPACITY;
@@ -2505,7 +2727,7 @@ LONG nGetGeometry(struct NepClassMS *ncm, struct IOStdReq *ioreq)
          (ncm->ncm_DeviceType == PDT_WORM) ||
          (ncm->ncm_DeviceType == PDT_CDROM)))
     {
-        KPRINTF(10, ("SIMPLE_SCSI or PDT_WORM/CDROM\n"));
+        KPRINTF(10, ("reading mode page 3 (not SIMPLE_SCSI, not WORM/CDROM)\n"));
         // cd roms don't have valid or sensible capacity mode pages
         if((mpdata = nGetModePage(ncm, 0x03)))
         {
@@ -2627,31 +2849,17 @@ LONG nGetGeometry(struct NepClassMS *ncm, struct IOStdReq *ioreq)
        (ncm->ncm_Geometry.dg_Cylinders * ncm->ncm_Geometry.dg_TrackSectors * ncm->ncm_Geometry.dg_Heads == ncm->ncm_Geometry.dg_TotalSectors - 1) &&
        (!(ncm->ncm_CDC->cdc_PatchFlags & PFF_FIX_CAPACITY)))
     {
-        if(!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK))
+        if(nApplyFallback(ncm, PFF_FIX_CAPACITY, "Fix Capacity", TRUE, RETURN_WARN))
         {
-            ncm->ncm_CDC->cdc_PatchFlags |= PFF_FIX_CAPACITY;
-            psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                           "Fallback: Enabling Fix Capacity.");
-            nStoreConfig(ncm);
             ncm->ncm_Geometry.dg_TotalSectors--;
-        } else {
-            psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                           "Fix Capacity is probably needed for this device. Please check this.");
         }
     }
     else if(gotblks && gotcyl && gotheads && gotsect &&
             (ncm->ncm_Geometry.dg_Cylinders * ncm->ncm_Geometry.dg_TrackSectors * ncm->ncm_Geometry.dg_Heads == ncm->ncm_Geometry.dg_TotalSectors + 1) &&
             ncm->ncm_CDC->cdc_PatchFlags & PFF_FIX_CAPACITY)
     {
-        if(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK)
+        if(nApplyFallback(ncm, PFF_FIX_CAPACITY, "Fix Capacity", FALSE, RETURN_ERROR))
         {
-            psdAddErrorMsg(RETURN_ERROR, (STRPTR) libname,
-                           "Fix Capacity is probably enabled incorrectly. Please check this.");
-        } else {
-            ncm->ncm_CDC->cdc_PatchFlags &= ~PFF_FIX_CAPACITY;
-            psdAddErrorMsg(RETURN_ERROR, (STRPTR) libname,
-                           "Fallback: Disabling Fix Capacity.");
-            nStoreConfig(ncm);
             ncm->ncm_Geometry.dg_TotalSectors++;
         }
     }
@@ -2662,13 +2870,7 @@ LONG nGetGeometry(struct NepClassMS *ncm, struct IOStdReq *ioreq)
     {
         psdAddErrorMsg(RETURN_WARN, (STRPTR) libname, "Firmware returns known bogus geometry, will fall back to faked geometry!");
         gotheads = gotcyl = gotsect = FALSE;
-        if((ncm->ncm_CDC->cdc_PatchFlags & (PFF_SIMPLE_SCSI|PFF_NO_FALLBACK)) == PFF_SIMPLE_SCSI)
-        {
-            ncm->ncm_CDC->cdc_PatchFlags |= PFF_SIMPLE_SCSI;
-            psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                           "Fallback: Enabling Simple SCSI.");
-            nStoreConfig(ncm);
-        }
+        nApplyFallback(ncm, PFF_SIMPLE_SCSI, "Simple SCSI", TRUE, RETURN_WARN);
     }
 
     // missing more than one?
@@ -2759,41 +2961,58 @@ LONG nStartStop(struct NepClassMS *ncm, struct IOStdReq *ioreq)
 /* \\\ */
 
 /* /// "nSetNakTimeout()" */
-/* Arm (or re-arm) a pipe's NAK timeout. No-op for a missing pipe or a zero
-   timeout, so callers can pass cdc_NakTimeout*100 unguarded. The BOT error
-   paths also use this to relax the window on a busy device instead of
-   re-aborting at the configured rate. */
+/* Set a pipe's NAK timeout; zero switches it off. No-op for a missing pipe,
+   so callers can pass any of the unit's pipe pointers unguarded. The HCD
+   applies it as a deadline on each transfer, counted from the submit - which
+   makes this, in effect, the command timeout. */
 void nSetNakTimeout(struct NepClassMS *ncm, struct PsdPipe *pp, ULONG timeout_ms)
 {
-    if(pp && timeout_ms)
+    if(pp)
     {
         psdSetAttrs(PGA_PIPE, pp,
-                    PPA_NakTimeout, TRUE,
+                    PPA_NakTimeout, timeout_ms != 0,
                     PPA_NakTimeoutTime, timeout_ms,
                     TAG_END);
     }
 }
 /* \\\ */
 
+/* /// "nNakTimeoutMs()" */
+/* The configured NAK timeout in ms, with the optical-drive floor: CD/DVD
+   drives NAK for seconds while seeking or spinning up, so a too-short value is
+   raised to MIN_CD_NAKTIMEOUT. Never lowers a longer one, and a configured
+   zero (NAK timeouts switched off) stays zero. */
+ULONG nNakTimeoutMs(struct NepClassMS *ncm)
+{
+    ULONG nak = ncm->ncm_CDC->cdc_NakTimeout;
+
+    if(nak && (nak < MIN_CD_NAKTIMEOUT) &&
+       ((ncm->ncm_DeviceType == PDT_WORM) || (ncm->ncm_DeviceType == PDT_CDROM)))
+    {
+        nak = MIN_CD_NAKTIMEOUT;
+    }
+    return(nak*100);
+}
+/* \\\ */
+
 /* /// "nApplyNakTimeout()" */
-/* Arm every pipe the unit currently owns. EP0 gets 100ms more than the data
-   pipes on purpose: the control pipe carries the recovery traffic (CLEAR
-   FEATURE, bulk-only reset) that has to survive a data pipe timing out, so it
-   must outlive them. That offset is why EP0 cannot just be handed to
-   nSetNakTimeout by the caller - with NAK timeouts switched off the sum would
-   be a live 100ms window instead of "off". A zero timeout is a no-op here, so
-   no caller needs a guard. */
+/* Set the timeout on every pipe the unit currently owns; zero switches it
+   off on all of them. EP0 gets 100ms more than the data pipes on purpose: the
+   control pipe carries the recovery traffic (CLEAR FEATURE, bulk-only reset)
+   that has to survive a data pipe timing out, so it must outlive them. That
+   offset is why EP0 cannot just be handed to nSetNakTimeout by the caller -
+   with NAK timeouts switched off the sum would be a live 100ms window instead
+   of "off". */
 void nApplyNakTimeout(struct NepClassMS *ncm, ULONG timeout_ms)
 {
-    if(timeout_ms)
-    {
-        nSetNakTimeout(ncm, ncm->ncm_EP0Pipe, timeout_ms+100);
-    }
+    nSetNakTimeout(ncm, ncm->ncm_EP0Pipe, timeout_ms ? timeout_ms+100 : 0);
     nSetNakTimeout(ncm, ncm->ncm_EPInPipe, timeout_ms);
     nSetNakTimeout(ncm, ncm->ncm_EPOutPipe, timeout_ms);
     nSetNakTimeout(ncm, ncm->ncm_EPCmdPipe, timeout_ms);
     nSetNakTimeout(ncm, ncm->ncm_EPIntPipe, timeout_ms);
-    /* the per-tag stream pipes, if the UAS tag engine is up */
+    /* the UAS engine's stream pipes, if it is up: task management, then
+       the three of every tag */
+    nSetNakTimeout(ncm, ncm->ncm_UasTMStatusPipe, timeout_ms);
     MS_FOREACH_TAG(ncm, ut)
     {
         nSetNakTimeout(ncm, ut->ut_StatusPipe, timeout_ms);
@@ -3113,13 +3332,7 @@ LONG nRead64(struct NepClassMS *ncm, struct IOStdReq *ioreq)
        (((ioreq->io_Offset >> ncm->ncm_BlockShift)<<ncm->ncm_BlockShift) != ioreq->io_Offset))
     {
         KPRINTF(20, ("unaligned read access offset %ld, length %ld...\n", ioreq->io_Offset, dataremain));
-        if((!(ncm->ncm_CDC->cdc_PatchFlags & PFF_EMUL_LARGE_BLK)) && (!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK)))
-        {
-            ncm->ncm_CDC->cdc_PatchFlags |= PFF_EMUL_LARGE_BLK;
-            psdAddErrorMsg(RETURN_ERROR, (STRPTR) libname,
-                           "Fallback: Enabling emulation for large block devices.");
-            nStoreConfig(ncm);
-        }
+        nApplyFallback(ncm, PFF_EMUL_LARGE_BLK, "Emulate on larger block sizes", TRUE, RETURN_ERROR);
         if(ncm->ncm_CDC->cdc_PatchFlags & PFF_EMUL_LARGE_BLK)
         {
             return(nRead64Emul(ncm, ioreq));
@@ -3258,13 +3471,7 @@ LONG nWrite64(struct NepClassMS *ncm, struct IOStdReq *ioreq)
        ((ioreq->io_Offset >> ncm->ncm_BlockShift)<<ncm->ncm_BlockShift != ioreq->io_Offset))
     {
         KPRINTF(20, ("unaligned write access offset %ld, length %ld...\n", ioreq->io_Offset, dataremain));
-        if((!(ncm->ncm_CDC->cdc_PatchFlags & PFF_EMUL_LARGE_BLK)) && (!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK)))
-        {
-            ncm->ncm_CDC->cdc_PatchFlags |= PFF_EMUL_LARGE_BLK;
-            psdAddErrorMsg(RETURN_ERROR, (STRPTR) libname,
-                           "Fallback: Enabling emulation for large block devices.");
-            nStoreConfig(ncm);
-        }
+        nApplyFallback(ncm, PFF_EMUL_LARGE_BLK, "Emulate on larger block sizes", TRUE, RETURN_ERROR);
         if(ncm->ncm_CDC->cdc_PatchFlags & PFF_EMUL_LARGE_BLK)
         {
             return(nWrite64Emul(ncm, ioreq));
@@ -3810,7 +4017,7 @@ static LONG nScsiDirectInner(struct NepClassMS *ncm, struct SCSICmd *scsicmd)
     }
 
     pf = ncm->ncm_CDC->cdc_PatchFlags;
-    if((res == HFERR_Phase) && (!(pf & PFF_NO_FALLBACK)) && (!(pf & PFF_SIMPLE_SCSI)))
+    if((res == HFERR_Phase) && (!(pf & PFF_SIMPLE_SCSI)))
     {
         switch(scsicmd->scsi_Command[0])
         {
@@ -3833,10 +4040,7 @@ static LONG nScsiDirectInner(struct NepClassMS *ncm, struct SCSICmd *scsicmd)
                 break;
 
             default:
-                ncm->ncm_CDC->cdc_PatchFlags |= PFF_SIMPLE_SCSI;
-                psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                               "Fallback: Enabling Simple SCSI.");
-                nStoreConfig(ncm);
+                nApplyFallback(ncm, PFF_SIMPLE_SCSI, "Simple SCSI", TRUE, RETURN_WARN);
                 break;
         }
     }
@@ -3851,19 +4055,12 @@ static LONG nScsiDirectInner(struct NepClassMS *ncm, struct SCSICmd *scsicmd)
 
     if(res && (scsicmd->scsi_Command[0] == SCSI_INQUIRY))
     {
-        if((!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK)) && (!(ncm->ncm_CDC->cdc_PatchFlags & PFF_FIX_INQ36)))
+        /* a ladder: clamp the allocation length first, synthesize after */
+        if(!(ncm->ncm_CDC->cdc_PatchFlags & PFF_FIX_INQ36))
         {
-            ncm->ncm_CDC->cdc_PatchFlags |= PFF_FIX_INQ36;
-            psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                           "Fallback: Enabling Trim Inquiry.");
-            nStoreConfig(ncm);
-        }
-        else if((!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK)) && (!(ncm->ncm_CDC->cdc_PatchFlags & PFF_FAKE_INQUIRY)))
-        {
-            ncm->ncm_CDC->cdc_PatchFlags |= PFF_FAKE_INQUIRY;
-            psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                           "Fallback: Enabling Fake Inquiry.");
-            nStoreConfig(ncm);
+            nApplyFallback(ncm, PFF_FIX_INQ36, "Trim Inquiry", TRUE, RETURN_WARN);
+        } else {
+            nApplyFallback(ncm, PFF_FAKE_INQUIRY, "Fake Inquiry", TRUE, RETURN_WARN);
         }
     }
 
@@ -3988,38 +4185,18 @@ void nUnlockXFer(struct NepClassMS *ncm)
 }
 /* \\\ */
 
-/* /// "nStoreConfig()" */
-BOOL nStoreConfig(struct NepClassMS *ncm)
+/* /// "nApplyFallback()" */
+/* nTryFallback(), and remember the change in the device's record. For the
+   unit task: it goes through the task's own neptune.library base. */
+BOOL nApplyFallback(struct NepClassMS *ncm, ULONG flag, CONST_STRPTR name,
+                    BOOL enable, LONG rc)
 {
-    APTR pic;
-    struct NepClassMS *cncm;
-    if(ncm->ncm_Interface)
+    if(!nTryFallback(ps, ncm, flag, name, enable, rc))
     {
-        pic = psdGetUsbDevCfg(libname, ncm->ncm_DevIDString, ncm->ncm_IfIDString);
-        if(!pic)
-        {
-            psdSetUsbDevCfg(libname, ncm->ncm_DevIDString, ncm->ncm_IfIDString, NULL);
-            pic = psdGetUsbDevCfg(libname, ncm->ncm_DevIDString, ncm->ncm_IfIDString);
-        }
-        if(pic)
-        {
-            psdAddCfgEntry(pic, ncm->ncm_CDC);
-            cncm = ncm;
-            while(((struct Node *) cncm)->ln_Succ)
-            {
-                if(cncm->ncm_UnitLUN0 != ncm)
-                {
-                    break;
-                }
-                psdAddCfgEntry(pic, cncm->ncm_CUC);
-                cncm = (struct NepClassMS *) ((struct Node *) cncm)->ln_Succ;
-            }
-            return(TRUE);
-        }
-    } else {
-        return(TRUE);
+        return(FALSE);
     }
-    return(FALSE);
+    nStoreConfig(ps, ncm);
+    return(TRUE);
 }
 /* \\\ */
 
@@ -4233,13 +4410,7 @@ LONG nGetWriteProtect(struct NepClassMS *ncm)
                                    "Failed to get write protection state: %ld",
                                    ioerr);
                 }
-                if(!(ncm->ncm_CDC->cdc_PatchFlags & PFF_NO_FALLBACK))
-                {
-                    ncm->ncm_CDC->cdc_PatchFlags |= PFF_SIMPLE_SCSI;
-                    psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                                   "Fallback: Enabling Simple SCSI.");
-                }
-                nStoreConfig(ncm);
+                nApplyFallback(ncm, PFF_SIMPLE_SCSI, "Simple SCSI", TRUE, RETURN_WARN);
                 return(0);
             }
         }
@@ -4744,8 +4915,8 @@ static BOOL nAddRow(Object *group, Object **cells, ULONG count)
 #undef IntuitionBase
 #define IntuitionBase ncm->ncm_IntBase
 
-/* Fill the two filesystem groups: handler, DOS type and control string on the
-   device page, DOS name and buffer count on the LUN page — one row each per
+/* Fill the two filesystem groups: handler, DOS type, control string and stack
+   on the device page, DOS name and buffer count on the LUN page - one row each per
    MSFsTable entry. Built by loop rather than spelled out in the object tree,
    so a new filesystem is a table entry and nothing else; MUI accepts runtime
    children through OM_ADDMEMBER as long as the group has not been set up yet
@@ -4753,7 +4924,7 @@ static BOOL nAddRow(Object *group, Object **cells, ULONG count)
 static BOOL nAddFsRows(struct NepClassMS *ncm, char dostypebuf[][10])
 {
     struct ClsDevCfg *cdc = ncm->ncm_CDC;
-    Object *cells[6];
+    Object *cells[8];
 
     cells[0] = HSpace(0);
     cells[1] = Label("DOSName");
@@ -4798,7 +4969,19 @@ static BOOL nAddFsRows(struct NepClassMS *ncm, char dostypebuf[][10])
             MUIA_String_Contents, (IPTR) nDevFsControl(cdc, fs),
             MUIA_String_MaxLen, 63,
             End;
-        if(!nAddRow(ncm->ncm_FsDevGroupObj, cells, 6))
+        /* in bytes, as a mountlist has it; for a handler DOS loads from its
+           file - one that FileSystem.resource holds brings its own */
+        cells[6] = Label("Stack:");
+        cells[7] = ncm->ncm_FsStackObj[fs] = (APTR) StringObject,
+            StringFrame,
+            MUIA_HorizWeight, 25,
+            MUIA_CycleChain, 1,
+            MUIA_String_AdvanceOnCR, TRUE,
+            MUIA_String_Integer, *nDevFsStack(cdc, fs),
+            MUIA_String_Accept, (IPTR) "0123456789",
+            MUIA_String_MaxLen, 8,
+            End;
+        if(!nAddRow(ncm->ncm_FsDevGroupObj, cells, 8))
         {
             return(FALSE);
         }
@@ -4891,9 +5074,9 @@ void nGUITask()
         nGUITaskCleanup(ncm);
         return;
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
-        KPRINTF(10, ("Couldn't open poseidon.library.\n"));
+        KPRINTF(10, ("Couldn't open neptune.library.\n"));
         nGUITaskCleanup(ncm);
         return;
     }
@@ -4909,11 +5092,11 @@ void nGUITask()
     ncm->ncm_App = (APTR) ApplicationObject,
         MUIA_Application_Title      , (IPTR) libname,
         MUIA_Application_Version    , (IPTR) VERSION_STRING,
-        MUIA_Application_Copyright  , (IPTR) "�2002-2009 Chris Hodges",
+        MUIA_Application_Copyright  , (IPTR) "(C) 2002-2009 Chris Hodges",
         MUIA_Application_Author     , (IPTR) "Chris Hodges <chrisly@platon42.de>",
-        MUIA_Application_Description, (IPTR) "Settings for the massstorage.class",
+        MUIA_Application_Description, (IPTR)"Settings for the " CLASS_NAME,
         MUIA_Application_Base       , (IPTR) "MASSSTORAGE",
-        MUIA_Application_HelpFile   , (IPTR) "HELP:Poseidon.guide",
+        MUIA_Application_HelpFile   , (IPTR) "HELP:Neptune.guide",
         MUIA_Application_Menustrip  , (IPTR) MenustripObject,
             Child, (IPTR) MenuObjectT((IPTR) "Project"),
                 Child, (IPTR) (ncm->ncm_AboutMI = (APTR) MenuitemObject,
@@ -5147,7 +5330,7 @@ void nGUITask()
                         Child, (IPTR) VSpace(0),
 
                         /* One row per mountable filesystem, added by nAddFsRows() once the tree exists */
-                        Child, (IPTR) (ncm->ncm_FsDevGroupObj = (APTR) ColGroup(6),
+                        Child, (IPTR) (ncm->ncm_FsDevGroupObj = (APTR) ColGroup(8),
                             End),
                         Child, (IPTR) VSpace(0),
                         End,
@@ -5277,6 +5460,13 @@ void nGUITask()
                         MUIA_InputMode, MUIV_InputMode_RelVerify,
                         MUIA_Text_Contents, ncm->ncm_Interface ? (IPTR) "\33c Save as Default " : (IPTR) "\33c Save Defaults ",
                         End),
+                    Child, (IPTR) (ncm->ncm_ForgetObj = (APTR) TextObject, ButtonFrame,
+                        MUIA_ShowMe, (IPTR) ncm->ncm_Interface,
+                        MUIA_Background, MUII_ButtonBack,
+                        MUIA_CycleChain, 1,
+                        MUIA_InputMode, MUIV_InputMode_RelVerify,
+                        MUIA_Text_Contents, (IPTR) "\33c Forget Device ",
+                        End),
                     Child, (IPTR) (ncm->ncm_CloseObj = (APTR) TextObject, ButtonFrame,
                         MUIA_Background, MUII_ButtonBack,
                         MUIA_CycleChain, 1,
@@ -5323,6 +5513,8 @@ void nGUITask()
              ncm->ncm_App, 2, MUIM_Application_ReturnID, ID_STORE_CONFIG);
     DoMethod(ncm->ncm_SetDefaultObj, MUIM_Notify, MUIA_Pressed, FALSE,
              ncm->ncm_App, 2, MUIM_Application_ReturnID, ID_DEF_CONFIG);
+    DoMethod(ncm->ncm_ForgetObj, MUIM_Notify, MUIA_Pressed, FALSE,
+             ncm->ncm_App, 2, MUIM_Application_ReturnID, ID_FORGET_CONFIG);
     DoMethod(ncm->ncm_CloseObj, MUIM_Notify, MUIA_Pressed, FALSE,
              ncm->ncm_App, 2, MUIM_Application_ReturnID, MUIV_Application_ReturnID_Quit);
 
@@ -5428,6 +5620,9 @@ void nGUITask()
                         tmpstr = "";
                         get(ncm->ncm_FsDosTypeObj[fs], MUIA_String_Contents, &tmpstr);
                         *nDevFsDosType(ncm->ncm_CDC, fs) = nGetDosType(tmpstr);
+                        IPTR stack = 0;
+                        get(ncm->ncm_FsStackObj[fs], MUIA_String_Integer, &stack);
+                        *nDevFsStack(ncm->ncm_CDC, fs) = (stack < MSFS_MIN_STACK) ? MSFS_MIN_STACK : stack;
                     }
 
                     if(ncm->ncm_Interface)
@@ -5468,14 +5663,14 @@ void nGUITask()
                         {
                             psdAddCfgEntry(pic, ncm->ncm_CDC);
                             psdAddCfgEntry(pic, ncm->ncm_CUC);
-                            psdSaveCfgToDisk(NULL, FALSE);
+                            psdSaveCfgToDisk(NULL);
                         }
                     }
-                    if(nStoreConfig(ncm))
+                    if(nStoreConfig(ps, ncm))
                     {
                         if(retid != MUIV_Application_ReturnID_Quit)
                         {
-                            psdSaveCfgToDisk(NULL, FALSE);
+                            psdSaveCfgToDisk(NULL);
                         }
                         retid = MUIV_Application_ReturnID_Quit;
                     }
@@ -5526,7 +5721,27 @@ void nGUITask()
                 }
 
                 case ID_ABOUT:
-                    MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, PSD_OK_TXT("Blimey!"), VERSION_STRING "\n\nAutomounting by the a4091.device mounter,\n(c) Toni Wilen and contributors.\nSee LEGAL for full attribution.", NULL);
+                    NEP_CLASS_ABOUT_EXTRA(ncm->ncm_App, ncm->ncm_MainWindow,
+                                          "\n\nAutomounting by a fork of the a4091.device mounter,\n(c) Toni Wilen and contributors.\nSee LEGAL for full attribution.");
+                    break;
+
+                case ID_FORGET_CONFIG:
+                    /* Drop this class's record for the device so the class
+                       defaults govern it again. Only our own payload goes:
+                       NeptuneUSB's data for the device (custom name, forced
+                       binding) stays. The live units follow through
+                       ConfigChangedEvent -> nReapplyConfig(), which runs once
+                       this window is gone (it skips units with a window open). */
+                    if(MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "Forget|Cancel",
+                                    "Forget the saved settings of this device?\n"
+                                    "The class defaults will apply to it again.", NULL))
+                    {
+                        psdSetUsbDevCfg(libname, ncm->ncm_DevIDString, ncm->ncm_IfIDString, NULL);
+                        psdSaveCfgToDisk(NULL);
+                        psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
+                                       "Forgot the saved settings of %s.", ncm->ncm_DevIDString);
+                        retid = MUIV_Application_ReturnID_Quit;
+                    }
                     break;
             }
             if(retid == MUIV_Application_ReturnID_Quit)
@@ -5584,13 +5799,13 @@ void AutoDetectMaxTransfer(struct NepClassMS *cncm)
     }
     if(!cncm->ncm_UnitReady)
     {
-        MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, PSD_OK_TXT("Argh!"), "No disk/media in drive!", NULL);
+        MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "No disk/media in drive!", NULL);
         return;
     }
     memory = (UBYTE *) AllocVec(memsize, MEMF_CLEAR);
     if(!memory)
     {
-        MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, PSD_OK_TXT("Argh!"), "Sorry, out of memory!", NULL);
+        MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "Sorry, out of memory!", NULL);
         return;
     }
     mp = CreateMsgPort();
@@ -5626,7 +5841,7 @@ void AutoDetectMaxTransfer(struct NepClassMS *cncm)
                         ioerr = DoIO((struct IORequest *) ioreq);
                         if(ioerr)
                         {
-                            MUI_Request(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, ">:-{", "Error %ld while reading block %ld!\nAborting process...", ioerr, block);
+                            MUI_Request(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "Error %ld while reading block %ld!\nAborting process...", ioerr, block);
                             bail = TRUE;
                             break;
                         }
@@ -5644,7 +5859,7 @@ void AutoDetectMaxTransfer(struct NepClassMS *cncm)
                             {
                                 if(!memcmp(&orgbuffer[block * maxtrans], &orgbuffer[(block + 1) * maxtrans], (size_t) maxtrans))
                                 {
-                                    res = MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "Continue|Abort", "Sorry, media contents do not\nseem to be diversive enough!\nResults might be wrong!", NULL);
+                                    res = MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "Continue|Abort", "Medium contents are too uniform\nfor a reliable test.\nResults might be wrong.", NULL);
                                     if(!res)
                                     {
                                         bail = TRUE;
@@ -5677,13 +5892,13 @@ void AutoDetectMaxTransfer(struct NepClassMS *cncm)
                             ioerr = DoIO((struct IORequest *) ioreq);
                             if(ioerr)
                             {
-                                MUI_Request(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, ">:-{", "Error %ld while reading at offset %ld!\nAborting process...", ioerr, &ioreq->io_Offset);
+                                MUI_Request(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "Error %ld while reading at offset %ld!\nAborting process...", ioerr, &ioreq->io_Offset);
                                 bail = TRUE;
                                 break;
                             }
                             if(memcmp(&orgbuffer[ioreq->io_Offset], &cmpbuffer[ioreq->io_Offset], (size_t) maxtrans))
                             {
-                                MUI_Request(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "Hmpf!", "Reading failed at MaxTrans = %08lx", maxtrans-1);
+                                MUI_Request(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "Reading failed at MaxTrans = %08lx", maxtrans-1);
                                 if(ncm->ncm_CDC->cdc_MaxTransfer)
                                 {
                                     ncm->ncm_CDC->cdc_MaxTransfer--;
@@ -5693,7 +5908,7 @@ void AutoDetectMaxTransfer(struct NepClassMS *cncm)
                             }
                         }
                         if(bail) break;
-                        //MUI_Request(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, PSD_OK_TXT("Wow!"), "Test with %ld (%ld) succeeded!", maxtrans, numblocks);
+                        //MUI_Request(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "Test with %ld (%ld) succeeded!", maxtrans, numblocks);
                         if(ncm->ncm_CDC->cdc_MaxTransfer < 7)
                         {
                             ncm->ncm_CDC->cdc_MaxTransfer++;
@@ -5703,20 +5918,20 @@ void AutoDetectMaxTransfer(struct NepClassMS *cncm)
                     } while(TRUE);
                     if(!bail)
                     {
-                        MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, PSD_OK_TXT("Wow!"), "Test succeeded, setting MaxTrans to maximum value!", NULL);
+                        MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "Test succeeded, setting MaxTrans to maximum value!", NULL);
                     }
                 } while(FALSE);
                 CloseDevice((struct IORequest *) ioreq);
             } else {
-                MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, PSD_OK_TXT("Argh!"), "Couldn't open device!", NULL);
+                MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "Couldn't open device!", NULL);
             }
             DeleteIORequest((struct IORequest *) ioreq);
         } else {
-            MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, PSD_OK_TXT("Argh!"), "No IOReq!", NULL);
+            MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "No IOReq!", NULL);
         }
         DeleteMsgPort(mp);
     } else {
-        MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, PSD_OK_TXT("Argh!"), "No MsgPort!", NULL);
+        MUI_RequestA(ncm->ncm_App, ncm->ncm_MainWindow, 0, NULL, "OK", "No MsgPort!", NULL);
     }
     FreeVec(memory);
 }

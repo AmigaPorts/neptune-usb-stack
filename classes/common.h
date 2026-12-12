@@ -1,9 +1,9 @@
-/* common.h — shared include aggregator for all Poseidon USB class drivers.
+/* common.h - shared include aggregator for all Neptune USB class drivers.
  *
  * Every class compiles the shared classes/class_main.c skeleton and pulls in
- * this header for the common NDK/Poseidon includes. Per-class identity comes
+ * this header for the common NDK/Neptune includes. Per-class identity comes
  * from the class's CMakeLists via -D: the source uses CLASS_NAME directly, plus
- * VERSION_STRING — the $VER cookie built from it and the distribution version.
+ * VERSION_STRING - the $VER cookie built from it and the distribution version.
  */
 
 #include "class_version.h"
@@ -26,13 +26,14 @@
 
 #include <devices/timer.h>
 #include <devices/input.h>
+#include <devices/newstyle.h>
 #include <utility/utility.h>
 #include <dos/dos.h>
 #include <intuition/intuition.h>
 
 #include <devices/usb.h>
 #include <devices/usbhardware.h>
-#include <libraries/usbclass.h>
+#include <libraries/neptune_class.h>
 
 #include <string.h>
 #include <stddef.h>
@@ -42,7 +43,7 @@
 #include <proto/dos.h>
 #include <proto/commodities.h>
 #include <proto/intuition.h>
-#include <proto/poseidon.h>
+#include <proto/neptune.h>
 #include <proto/utility.h>
 #include <proto/keymap.h>
 #include <proto/layers.h>
@@ -75,17 +76,83 @@ static inline void nApplyInputTaskPriFloor(void)
     }
 }
 
-/* Plain wordings shared by every class driver, for psdTxt() (see
- * <libraries/poseidon.h>). Each class keeps its own traditional wording at its
- * own call site and passes it in as `flavour`; only the boring half is common.
- * The plain text is lan78xx.class's, which was already written this way.
+/**
+ * nInputHasAddEvent() - Test whether input.device implements IND_ADDEVENT.
+ * @ioreq: request on the opened device, idle. Its io_Command, io_Data and io_Length
+ *         are left changed; every sender sets all three before its DoIO().
  *
- * The specifier-prefix rule applies: the args listed below are what the call
- * site must pass, in that order.
+ * Asks NSCMD_DEVICEQUERY rather than trusting lib_Version: the 68k input.device 50.x
+ * is V50 but rejects the query, and its command 24 (CMD_NONSTD+15) is another function
+ * with which a key repeats for ever. Below V47 the query is not sent.
+ *
+ * Return: TRUE if the device lists IND_ADDEVENT.
  */
-#define PSD_BOUND_TXT(flavour)    psdTxt("Bound '%s' to %s unit %ld.", (flavour))  /* devname, unit name, unit no */
-#define PSD_BOUND1_TXT(flavour)   psdTxt("Bound '%s'.", (flavour))                 /* devname */
-#define PSD_RELEASED_TXT(flavour) psdTxt("Released '%s'.", (flavour))              /* devname */
-#define PSD_GIVEUP_TXT            psdTxt("Too many consecutive transfer errors; shutting the device down.", \
-                                         "That's it, that device pissed me off long enough!")
-#define PSD_OK_TXT(flavour)       psdTxt("OK", (flavour))                          /* requester gadget */
+static inline BOOL nInputHasAddEvent(struct IOStdReq *ioreq)
+{
+    if(ioreq->io_Device->dd_Library.lib_Version < 47)
+    {
+        return FALSE;
+    }
+
+    struct NSDeviceQueryResult nsdq = { 0 };
+
+    ioreq->io_Command = NSCMD_DEVICEQUERY;
+    ioreq->io_Data = &nsdq;
+    ioreq->io_Length = sizeof(nsdq);
+    ioreq->io_Actual = 0;
+    if(DoIO((struct IORequest *) ioreq) || (ioreq->io_Actual < sizeof(nsdq)) ||
+       (nsdq.nsdqr_SizeAvailable < sizeof(nsdq)) || !nsdq.nsdqr_SupportedCommands)
+    {
+        return FALSE;
+    }
+    for(const UWORD *cmd = nsdq.nsdqr_SupportedCommands; *cmd; cmd++)
+    {
+        if(*cmd == IND_ADDEVENT)
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* SANA-II buffer management copy hook (S2_CopyToBuff/S2_CopyFromBuff):
+ * a0 = to, a1 = from, d0 = length; returns a 16-bit BOOL. */
+typedef BOOL (*S2CopyBuffFunc)(APTR to asm("a0"), APTR from asm("a1"), ULONG len asm("d0"));
+
+static inline BOOL nCallS2Copy(APTR func, APTR to, APTR from, ULONG len)
+{
+    return ((S2CopyBuffFunc) func)(to, from, len);
+}
+
+/* TRUE if exec's device list already holds name - another USB stack's device of that
+ * name, or a second copy of this class - logged as why the class does not start.
+ * First thing in libInit(), before anything is allocated, so a FALSE return has
+ * nothing to unwind. The log needs neptune.library already in memory: libInit()
+ * runs in ramlib's context when a class loads from disk, where an OpenLibrary()
+ * that has to load would deadlock.
+ */
+static inline BOOL nDevNameTaken(CONST_STRPTR name)
+{
+    Forbid();
+    BOOL taken = (FindName(&EXEC_BASE_NAME->DeviceList, name) != NULL);
+    BOOL haveps = taken && (FindName(&EXEC_BASE_NAME->LibList, NEPTUNENAME) != NULL);
+    Permit();
+    if(haveps)
+    {
+        struct Library *ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION);
+        if(ps)
+        {
+            psdAddErrorMsg(RETURN_ERROR, (STRPTR) CLASS_NAME,
+                           "%s is already provided by another USB stack; %s does not start.",
+                           (STRPTR) name, (STRPTR) CLASS_NAME);
+            CloseLibrary(ps);
+        }
+    }
+    return taken;
+}
+
+/* Log wordings shared by every class driver. */
+#define NEP_BOUND_TXT     "Bound '%s' to %s unit %ld."   /* devname, unit name, unit no */
+#define NEP_BOUND1_TXT    "Bound '%s'."                  /* devname */
+#define NEP_RELEASED_TXT  "Released '%s'."               /* devname */
+#define NEP_GIVEUP_TXT    "Too many consecutive transfer errors; shutting the device down."

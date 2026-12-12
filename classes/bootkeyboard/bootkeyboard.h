@@ -32,7 +32,7 @@ struct NepHidBase
     struct Library     *nh_UtilityBase;   /* utility base */
 
     struct Library     *nh_MUIBase;       /* MUI master base */
-    struct Library     *nh_PsdBase;       /* Poseidon base */
+    struct Library     *nh_PsdBase;       /* neptune.library base */
     struct Library     *nh_IntBase;       /* Intuition base */
     struct Task        *nh_GUITask;       /* GUI Task */
 
@@ -60,7 +60,7 @@ struct NepClassHid
 {
     struct Node         nch_Node;         /* Node linkage */
     struct NepHidBase  *nch_ClsBase;      /* Up linkage */
-    struct Library     *nch_Base;         /* Poseidon base */
+    struct Library     *nch_Base;         /* neptune.library base */
     struct PsdDevice   *nch_Device;       /* Up linkage */
     struct PsdConfig   *nch_Config;       /* Up linkage */
     struct PsdInterface *nch_Interface;   /* Up linkage */
@@ -76,9 +76,8 @@ struct NepClassHid
     struct MsgPort     *nch_InpMsgPort;   /* input.device MsgPort */
     struct IOStdReq    *nch_InpIOReq;     /* input.device IORequest */
     struct InputEvent   nch_FakeEvent;    /* Input Event */
-    struct Library     *nch_InputBase;    /* Pointer to input.device base */
     IPTR                nch_IfNum;        /* Interface Number */
-    UWORD               nch_InpCmd;       /* IND_ADDEVENT on V47, else IND_WRITEEVENT */
+    UWORD               nch_InpCmd;       /* IND_ADDEVENT if listed, else IND_WRITEEVENT */
     BOOL                nch_IdleArmed;    /* Finite idle rate set at bind, first report still due */
     BOOL                nch_CapsLock;     /* Caps Lock pressed */
     UBYTE               nch_OldKeyArray[8]; /* Last keys pressed */

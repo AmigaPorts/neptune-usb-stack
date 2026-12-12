@@ -1,19 +1,19 @@
 /*
- * usbromstart.c — the Poseidon Kickstart-ROM startup resident.
+ * usbromstart.c - the Neptune Kickstart-ROM startup resident.
  *
  * A plain NT_TASK RTF_COLDSTART resident with no library of its own: exec calls
  * rt_Init once during the coldstart chain and that is the module's whole life.  It
  * exists so a Kickstart image can bring the USB stack up before strap picks a boot
- * volume — see docs/rom-image.md.  It brings up the whole stack:
- * hub/hubss/massstorage plus the input classes, a device
- * unit, one class scan, and then the boot gate below.
+ * volume; scripts/build-kickstart.py builds that image.  It brings up the whole stack:
+ * hub/hubss/massstorage plus the input classes, a device unit, one class scan, and
+ * then the boot gate below.
  *
  * Ported from the AROS originals (rom/usb/usbromearlystartup.c and
  * usbromlatestartup.c).
  *
  * The whole ROM set has to live in the -41..-49 window, because the Emu68 module
- * window — devicetree.resource, gic400.library, mailbox.resource, 68040.library
- * — is not initialised by "diag init" (105, which only relocates diag areas) but by
+ * window - devicetree.resource, gic400.library, mailbox.resource, 68040.library
+ * - is not initialised by "diag init" (105, which only relocates diag areas) but by
  * `romboot` at -40, which binds the Emu68 board's diag romtag.
  * Below us: the boot menu (-50), which lists the boot volumes this resident waits for,
  * and strap (-60). Within the window we are after the classes we ask for (-45)
@@ -33,21 +33,22 @@
 #include <dos/dos.h>                    /* RETURN_OK, for the psdAddErrorMsg log */
 #include <utility/tagitem.h>
 #include <libraries/expansionbase.h>
-#include <libraries/usbclass.h>
+#include <libraries/neptune_class.h>
 #include <devices/timer.h>
 
 #include <string.h>
 
-#include <libraries/poseidon.h>
-#include <proto/poseidon.h>
+#include <libraries/neptune.h>
+#include <proto/neptune.h>
 
 /* Inline LVO macros only, for both of these: the base is a local (TimerBase,
-   UsbClsBase — the names the inlines default to), because a ROM module may not
+   UsbClsBase - the names the inlines default to), because a ROM module may not
    carry a writable global to hold one. */
 #include <proto/timer.h>
-#include <inline/usbclass.h>
+#include <inline/neptune_class.h>
 
-#include <poseidon_version.h>
+#include <neptune_version.h>
+#include <nep_otherstack.h>
 #include "debug.h"
 
 /* This is only the compile-time default (cmake -DROMSTART_HCD=<name>); the slot
@@ -59,14 +60,14 @@
 /* Patchable host-controller slot.
  *
  * The ROM image is assembled from whatever modules the builder hands to
- * scripts/build-kickstart.sh, so pointing the resident at a different host
+ * scripts/build-kickstart.py, so pointing the resident at a different host
  * controller must not need a recompile of the whole distribution.  The name
  * therefore lives in a fixed-size field carrying its own cookie:
- * `build-kickstart.sh --hcd <name>` finds ROMSTART_HCD_COOKIE in the built module,
+ * `build-kickstart.py --hcd <name>` finds ROMSTART_HCD_COOKIE in the built module,
  * checks it occurs exactly once, and overwrites the 32 bytes that follow.  A byte
  * signature rather than a symbol because the module is linked -s.
  */
-#define ROMSTART_HCD_COOKIE "PSDHCD\1"   /* 8 bytes with the NUL; \1 = layout version */
+#define ROMSTART_HCD_COOKIE "NEPHCD\1"   /* 8 bytes with the NUL; \1 = layout version */
 
 static const struct {
     char cookie[8];
@@ -78,8 +79,8 @@ _Static_assert(sizeof(ROMSTART_HCD_NAME) <= sizeof(romstartHcd.name),
 
 /* Linker entry point (-Wl,-e,_doNotExecute): a resident module is data to the
    loader, never a program. */
-LONG __attribute__((used)) doNotExecute(void);
-LONG __attribute__((used)) doNotExecute(void) { return -1; }
+LONG __attribute__((used, section(".text.entry"))) doNotExecute(void);
+LONG __attribute__((used, section(".text.entry"))) doNotExecute(void) { return -1; }
 
 /* End-of-module marker for RT_ENDSKIP; defined by classes/class_end.c, which this
    target links last. */
@@ -87,8 +88,8 @@ extern const UBYTE endOfCode;
 
 /* Host controller probing: how many unit numbers to try before a failed unit is
    taken as the end of the list.  The units of one HCD are not one contiguous run of
-   like controllers — xhci.device's unit 0 is the SoC's own controller (devicetree
-   /scb/xhci) while units 1..n are the PCIe xHCI cards in bus order — so a machine
+   like controllers - xhci.device's unit 0 is the SoC's own controller (devicetree
+   /scb/xhci) while units 1..n are the PCIe xHCI cards in bus order - so a machine
    without the former fails unit 0 and still has everything on unit 1.  Past this
    floor the first failure ends the scan. */
 #define HCD_PROBE_UNITS     2
@@ -107,17 +108,17 @@ static ULONG initUsbRom(ULONG            dummy   asm("d0"),
                         BPTR             seglist asm("a0"),
                         struct ExecBase *sysbase asm("a6"));
 
-/* `residentId` feeds the shared $VER cookie (include/poseidon_version.h), so this
+/* `residentId` feeds the shared $VER cookie (include/neptune_version.h), so this
    module carries the same version identity as the rest of the distribution. */
-static const char residentName[] = "Poseidon ROM Init";
-static const char residentId[]   = PSD_VER("Poseidon ROM Startup");
+static const char residentName[] = "Neptune ROM Init";
+static const char residentId[]   = NEP_VER("Neptune ROM Startup");
 
-const struct Resident romTag __attribute__((used)) = {
+const struct Resident romTag __attribute__((used, section(".text.modhdr"))) = {
     RTC_MATCHWORD,
     (struct Resident *)&romTag,
     (APTR)&endOfCode,
     RTF_COLDSTART,
-    POSEIDON_VERSION,
+    NEPTUNE_VERSION,
     NT_TASK,
     -46,
     (char *)residentName,
@@ -127,22 +128,23 @@ const struct Resident romTag __attribute__((used)) = {
 
 /* Keyboard and mouse.
  *
- * hid.class is tried first and is expected to fail in the shipping ROM.
- * The two boot-protocol classes cover keyboard and mouse until PsdStackLoader
- * runs from the startup-sequence, at which point psdParseCfg()'s AfterDOS pass
- * releases their bindings and hands the devices to the disk-loaded hid.class.
+ * hid.usbclass is tried first and is expected to fail in the shipping ROM.
+ * The two boot-protocol classes cover keyboard and mouse until USBStart
+ * runs from the startup-sequence. Its class scan is the first one from a
+ * process, and that is what runs the AfterDOS pass: it releases the boot
+ * classes' bindings and hands the devices to the disk-loaded hid.class.
  *
  * Called before the bus is enumerated, so the hub tasks bind these in the same pass
  * that brings storage up: the keyboard is live *during* the boot gate below.
  */
 static void addInputClasses(struct Library *ps, CONST_STRPTR origin)
 {
-    if(psdAddClass("hid.class", 0))
+    if(psdAddClass("hid.usbclass", 0))
     {
-        psdAddErrorMsg(RETURN_OK, (STRPTR)origin, "Added hid.class from ROM.");
+        psdAddErrorMsg(RETURN_OK, (STRPTR)origin, "Added hid.usbclass from ROM.");
     } else {
-        psdAddClass("bootmouse.class", 0);
-        psdAddClass("bootkeyboard.class", 0);
+        psdAddClass("bootmouse.usbclass", 0);
+        psdAddClass("bootkeyboard.usbclass", 0);
         psdAddErrorMsg(RETURN_OK, (STRPTR)origin,
                        "Added boot mouse/keyboard classes from ROM.");
     }
@@ -185,7 +187,7 @@ static ULONG addHardware(struct Library *ps, CONST_STRPTR origin)
     return units;
 }
 
-/* TRUE once every device on the bus has finished enumerating — each one is
+/* TRUE once every device on the bus has finished enumerating - each one is
    either configured, dead, or gone. */
 static BOOL busSettled(struct Library *ps)
 {
@@ -240,7 +242,7 @@ static ULONG classCount(struct Library *UsbClsBase, ULONG method)
 }
 
 /* The class base is what carries usbDoMethodA(); psdAddClass() gave us the
-   Poseidon-side object. */
+   Neptune-side object. */
 static struct Library *classBase(struct Library *ps, APTR puc)
 {
     struct Library *base = NULL;
@@ -252,7 +254,7 @@ static struct Library *classBase(struct Library *ps, APTR puc)
     return base;
 }
 
-/* Length of expansion's mount list — the BootNodes the mounter enqueues for us
+/* Length of expansion's mount list - the BootNodes the mounter enqueues for us
    pre-DOS.  Forbid() because the mounter may be adding to it right now. */
 static LONG countMountNodes(struct ExpansionBase *eb)
 {
@@ -282,7 +284,7 @@ static LONG countMountNodes(struct ExpansionBase *eb)
  *   - the bus settled, so a device still enumerating keeps us here;
  *   - every hub done with its port pass, because a hub in its power-good wait,
  *     or between seeing a connection and enumerating it, has nothing in the
- *     device list yet and would otherwise read as settled — behind a chain of
+ *     device list yet and would otherwise read as settled - behind a chain of
  *     hubs the keyboard, mouse and disk are all still to come;
  *   - no unit reporting a medium on its way up, so an optical drive gets the
  *     seconds it needs to spin up and be mounted, and only then.
@@ -429,25 +431,35 @@ static ULONG initUsbRom(ULONG            dummy   asm("d0"),
 
     (void)dummy; (void)seglist; (void)sysbase;
 
-    KPRINTF(10, ("usbromstart: opening poseidon.library\n"));
+    KPRINTF(10, ("usbromstart: opening neptune.library\n"));
 
-    struct Library *ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION);
+    struct Library *ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION);
     if(!ps)
     {
-        KPRINTF(20, ("usbromstart: poseidon.library not available\n"));
+        KPRINTF(20, ("usbromstart: neptune.library not available\n"));
         return 0;
     }
 
-    APTR hubclass   = psdAddClass("hub.class", 0);
-    APTR hubssclass = psdAddClass("hubss.class", 0);
-    APTR msdclass   = psdAddClass("massstorage.class", 0);
+    /* Before DOS only a ROM-resident Poseidon can be in the list. */
+    UWORD other = nepPoseidonLoaded();
+    if(other)
+    {
+        psdAddErrorMsg(RETURN_ERROR, (STRPTR)origin, NEP_OTHERSTACK_TXT, (LONG)other);
+        CloseLibrary(ps);
+        return 0;
+    }
+
+    APTR hubclass   = psdAddClass("hub.usbclass", 0);
+    APTR hubssclass = psdAddClass("hubss.usbclass", 0);
+    APTR msdclass   = psdAddClass("massstorage.usbclass", 0);
     addInputClasses(ps, origin);
 
     ULONG units = addHardware(ps, origin);
 
     /* Unconditional, including on the no-HCD path: besides binding the root device's
-       classes, this is what sets ps_StartedAsTask, which is how psdParseCfg() later
-       knows to run the AfterDOS pass that hands keyboard and mouse to hid.class. */
+       classes, this is what sets ps_StartedAsTask, which is how the first class
+       scan from a process later knows to run the AfterDOS pass that hands keyboard
+       and mouse to hid.class. */
     psdClassScan();
 
     if(units)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# build.sh — build the Poseidon backport (in the shared GHCR toolchain container),
+# build.sh - build Neptune (in the shared GHCR toolchain container),
 # package it as an installable .lha, and/or push the built binaries to a live Amiga
 # over Cloanto Amiga Explorer (AE.exe).
 #
@@ -19,11 +19,12 @@
 # Usage
 #   ./build.sh [--build] [--package] [--upload] [--tools] [--all-cpus] [--dry-run]
 #     --build     build the stack in the toolchain container (debug backend/level below)
-#     --package   build, then create <build dir>/Poseidon-<ver>-<cpu>[-<backend>].lha
-#                 (use BACKEND=off for a release)
-#     --upload    push the built binaries to the Amiga
+#     --package   build, then create <build dir>/Neptune-<ver>-<cpu>[-<backend>]-<stamp>.lha
+#     --upload    push the built binaries to the Amiga: the library, the classes, the
+#                 commands, NeptuneUSB, USBEject and the VHI driver (to LIBS:VHI/)
 #     (none of --build/--package/--upload => --build --upload)
-#     --tools     also upload the optional per-gadget tools to SYS:Tools/
+#     --tools     also upload the optional per-gadget tools to SYS:Tools/, and the test
+#                 tools that no archive has (USBVideoTest)
 #     --all-cpus  build/package every released CPU (68020, 68040, 68060) in turn, each
 #                 in its own build dir; cannot be combined with --upload
 #     --dry-run   upload: show what would be copied; copy nothing
@@ -34,10 +35,20 @@
 #     AE=<path to AE.exe>
 #     BUILD_DIR=<path>     build dir, must live under the repo (default <repo>/build for the
 #                          default CPU, <repo>/build-<cpu tag> for any other)
-#     BACKEND=<pistorm|serial|off>  debug sink (default pistorm; use off for a release)
+#     BACKEND=<pistorm|serial|off>  debug sink (default pistorm; releases ship off)
 #     DEBUG=<level>                 min KPRINTF level (default 1 = verbose; higher = quieter)
 #     CPU=<68020|68040|68060>       target CPU (default 68040)
 #     FPU=<soft|hard>               FPU code generation (default: soft for 68020, hard otherwise)
+#     LTO=<on|off>                  link-time optimization (default on); off is for bisecting a
+#                                   suspected miscompile, not for releases
+#     NEPTUNE_CONFIGURE_ARGS=...   extra -D flags, appended last so they win
+#
+# Build stamp: every build made here is a local build and is marked as one. Each run
+# computes one stamp, dev-<YYYYMMDD>-<HHMMSS>-g<hash>[-dirty] (-dirty = uncommitted
+# changes to tracked files), and passes it as NEPTUNE_BUILD_STAMP; it ends up at the
+# tail of every binary's $VER (`Version <file> full` shows it), in the .lha name and in
+# the packaged ReadMe. Releases are built only by the tag-triggered CI workflow
+# (.github/workflows/release.yml), which never sets it.
 #
 set -euo pipefail
 
@@ -47,12 +58,32 @@ BUILD_IMAGE="${BUILD_IMAGE:-}"             # empty => scripts/docker-build.sh ow
 AE="${AE:-/mnt/c/Program Files/Cloanto/Amiga Explorer/Windows/AE.exe}"
 DEBUG_LEVEL="${DEBUG:-1}"
 DEBUG_BACKEND="${BACKEND:-pistorm}"
+LTO="${LTO:-on}"
+# The caller's extra -D flags, captured once: build_one exports NEPTUNE_CONFIGURE_ARGS, so
+# reading it back there would carry one CPU's flags into the next --all-cpus pass.
+USER_CONFIGURE_ARGS="${NEPTUNE_CONFIGURE_ARGS:-}"
+
+# The local-build stamp (see the header). One per run, so an --all-cpus run and the
+# separate package configure all carry the same one. Untracked files do not make a tree
+# dirty; no git => date and time only.
+build_stamp() {
+    local stamp hash
+    stamp="dev-$(date +%Y%m%d-%H%M%S)"
+    if hash="$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null)"; then
+        stamp+="-g$hash"
+        if [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+            stamp+="-dirty"
+        fi
+    fi
+    printf '%s\n' "$stamp"
+}
+BUILD_STAMP="$(build_stamp)"
 
 # The released CPU variants, and the default.
 # The FPU pairing is not a free choice: 68020 machines usually have no FPU and the
 # soft-float 020 runtime is the one that matches (libm020 without libm881), while 68040
 # and 68060 pair with the hard-float one. Nothing in the stack computes in floating point
-# anyway — only the optional PencamTool/SonixcamTool gamma table does.
+# anyway - only the optional USBPencam/USBSonixcam gamma table does.
 RELEASE_CPUS=(68020 68040 68060)
 DEFAULT_CPU=68040
 CPU="${CPU:-$DEFAULT_CPU}"
@@ -77,7 +108,7 @@ if (( DO_PACKAGE )); then DO_BUILD=1; fi
 
 # --all-cpus produces several build trees; there is no single one to upload from.
 if (( ALL_CPUS && DO_UPLOAD )); then
-    echo "--all-cpus builds every CPU variant — pick one with CPU=<cpu> to upload." >&2
+    echo "--all-cpus builds every CPU variant - pick one with CPU=<cpu> to upload." >&2
     exit 2
 fi
 
@@ -111,29 +142,35 @@ if (( ALL_CPUS )) && [[ -n "$BUILD_DIR_EXPLICIT" ]]; then
 fi
 cpu_setup "$CPU"
 
-# Deploy table — "<source under build/>|<Amiga destination>".  Mirrors dist/Install:
+# Deploy table - "<source under build/>|<Amiga destination>".  Mirrors dist/Install:
 CORE=(
-    "poseidon.library/poseidon.library|LIBS:poseidon.library"
-    "c/PsdStackLoader|C:PsdStackLoader"
-    "c/AddUSBHardware|C:AddUSBHardware"
-    "c/AddUSBClasses|C:AddUSBClasses"
-    "c/PsdDevLister|C:PsdDevLister"
-    "c/PsdErrorlog|C:PsdErrorlog"
-    "trident/Trident|SYS:Prefs/Trident"
+    "neptune.library/neptune.library|LIBS:neptune.library"
+    "c/USBStart|C:USBStart"
+    "c/USBAddHardware|C:USBAddHardware"
+    "c/USBAddClasses|C:USBAddClasses"
+    "c/USBList|C:USBList"
+    "c/USBErrorlog|C:USBErrorlog"
+    "neptuneusb/NeptuneUSB|SYS:Prefs/NeptuneUSB"
     "usbeject/USBEject|SYS:WBStartup/USBEject"
+    "vhi/neptune.vhi|LIBS:VHI/neptune.vhi"
 )
 # Optional per-gadget tools
 GADGET_TOOLS=(
-    "tools/DRadioTool|SYS:Tools/DRadioTool"
-    "tools/PencamTool|SYS:Tools/PencamTool"
-    "tools/PowManTool|SYS:Tools/PowManTool"
-    "tools/RocketTool|SYS:Tools/RocketTool"
-    "tools/SonixcamTool|SYS:Tools/SonixcamTool"
-    "tools/UPSTool|SYS:Tools/UPSTool"
+    "tools/USBRadio|SYS:Tools/USBRadio"
+    "tools/USBPencam|SYS:Tools/USBPencam"
+    "tools/USBPowMan|SYS:Tools/USBPowMan"
+    "tools/USBRocket|SYS:Tools/USBRocket"
+    "tools/USBSonixcam|SYS:Tools/USBSonixcam"
+    "tools/USBUPS|SYS:Tools/USBUPS"
+    "tools/USBVideo|SYS:Tools/USBVideo"
+)
+# Test tools: built and uploaded with the gadget tools, in no archive
+TEST_TOOLS=(
+    "tools/USBVideoTest|SYS:Tools/USBVideoTest"
 )
 
 # --- helpers -----------------------------------------------------------------
-ae() { "$AE" "$@"; }                       # AE.exe always exits 0 — parse its output, not $?
+ae() { "$AE" "$@"; }                       # AE.exe always exits 0 - parse its output, not $?
 
 # Create an Amiga dir if missing (MakeDir errors harmlessly when it already exists).
 ensure_dir() { ae MakeDir "$1" >/dev/null 2>&1 || true; }
@@ -142,7 +179,7 @@ ok=0 fail=0
 copy_one() {                               # copy_one <src-under-build> <amiga-dest>
     local src="$BUILD_DIR/$1" dest="$2" win out
     if [[ ! -f "$src" ]]; then
-        printf '  \e[31mMISS\e[0m %-42s (not built — run --build?)\n' "$1" >&2
+        printf '  \e[31mMISS\e[0m %-42s (not built - run --build?)\n' "$1" >&2
         fail=$((fail + 1)); return
     fi
     if (( DRY )); then
@@ -162,19 +199,19 @@ copy_one() {                               # copy_one <src-under-build> <amiga-d
 
 deploy_group() { local e; for e in "$@"; do copy_one "${e%%|*}" "${e#*|}"; done; }
 
-# Every built class under build/classes/*/*.class -> SYS:Classes/USB/<file> (output names
-# differ from dir names — pegasus.class, dm9601eth.class, usbaudio.class, … — so glob the
+# Every built class under build/classes/*/*.usbclass -> DEVS:USBClasses/<file> (output names
+# differ from dir names - pegasus.usbclass, dm9601eth.usbclass, usbaudio.usbclass, ... - so glob the
 # actual artifacts rather than the source-dir names).
 deploy_classes() {
     local f rel; local -a list
-    mapfile -t list < <(find "$BUILD_DIR/classes" -name '*.class' -type f 2>/dev/null | sort)
+    mapfile -t list < <(find "$BUILD_DIR/classes" -name '*.usbclass' -type f 2>/dev/null | sort)
     if (( ${#list[@]} == 0 )); then
-        printf '  \e[31mMISS\e[0m %-42s (no classes built — run --build?)\n' "classes/*/*.class" >&2
+        printf '  \e[31mMISS\e[0m %-42s (no classes built - run --build?)\n' "classes/*/*.usbclass" >&2
         fail=$((fail + 1)); return
     fi
     for f in "${list[@]}"; do
         rel="${f#"$BUILD_DIR"/}"
-        copy_one "$rel" "SYS:Classes/USB/$(basename "$f")"
+        copy_one "$rel" "DEVS:USBClasses/$(basename "$f")"
     done
 }
 
@@ -188,18 +225,24 @@ build_one() {
         "$ROOT"/*) build_rel="${BUILD_DIR#"$ROOT"/}" ;;
         *) echo "BUILD_DIR must live under the repo ($ROOT) for the container build." >&2; exit 1 ;;
     esac
-    export POSEIDON_CONFIGURE_ARGS="-DPOSEIDON_DEBUG_BACKEND=$DEBUG_BACKEND -DPOSEIDON_DEBUG_LEVEL=$DEBUG_LEVEL -DM68K_CPU=$CPU -DM68K_FPU=$CPU_FPU"
-    export POSEIDON_BUILD_DIR="$build_rel"
-    [[ -n "$BUILD_IMAGE" ]] && export POSEIDON_BUILD_IMAGE="$BUILD_IMAGE"
+    local lto_arg; case "${LTO,,}" in
+        on|yes|1)  lto_arg="-DNEPTUNE_LTO=ON" ;;
+        off|no|0)  lto_arg="-DNEPTUNE_LTO=OFF" ;;
+        *) echo "LTO must be on or off (got '$LTO')" >&2; exit 2 ;;
+    esac
+    # The caller's own -D flags go last so they override ours.
+    export NEPTUNE_CONFIGURE_ARGS="-DNEPTUNE_DEBUG_BACKEND=$DEBUG_BACKEND -DNEPTUNE_DEBUG_LEVEL=$DEBUG_LEVEL -DM68K_CPU=$CPU -DM68K_FPU=$CPU_FPU $lto_arg -DNEPTUNE_BUILD_STAMP=$BUILD_STAMP $USER_CONFIGURE_ARGS"
+    export NEPTUNE_BUILD_DIR="$build_rel"
+    [[ -n "$BUILD_IMAGE" ]] && export NEPTUNE_BUILD_IMAGE="$BUILD_IMAGE"
 
     local what="building"; (( DO_PACKAGE )) && what="building + packaging"
-    echo ">> $what via scripts/docker-build.sh (cpu=$CPU, fpu=$CPU_FPU, debug backend=$DEBUG_BACKEND, level=$DEBUG_LEVEL) ..."
+    echo ">> $what via scripts/docker-build.sh (cpu=$CPU, fpu=$CPU_FPU, debug backend=$DEBUG_BACKEND, level=$DEBUG_LEVEL, lto=${LTO,,}, stamp=$BUILD_STAMP) ..."
     "$ROOT/scripts/docker-build.sh"
     if (( DO_PACKAGE )); then
-        # package has no build dependency — stage the freshly built tree into the .lha.
+        # package has no build dependency - stage the freshly built tree into the .lha.
         "$ROOT/scripts/docker-build.sh" --target package
         local lha
-        lha="$(ls -t "$BUILD_DIR"/Poseidon-*.lha 2>/dev/null | head -1 || true)"
+        lha="$(ls -t "$BUILD_DIR"/Neptune-*.lha 2>/dev/null | head -1 || true)"
         if [[ -z "$lha" ]]; then
             echo "package produced no .lha in $BUILD_DIR" >&2
             return 1
@@ -223,13 +266,13 @@ fi
 
 # --- upload ------------------------------------------------------------------
 if (( DO_UPLOAD )); then
-    # --dry-run touches nothing, so it does not need AE.exe — it just previews the plan.
+    # --dry-run touches nothing, so it does not need AE.exe - it just previews the plan.
     if (( ! DRY )); then
         [[ -x "$AE" || -f "$AE" ]] || { echo "AE.exe not found at: $AE  (set AE=...)" >&2; exit 1; }
 
-        # preflight: is the Amiga reachable? (retry — AE drops the odd request)
+        # preflight: is the Amiga reachable? (retry - AE drops the odd request)
         echo ">> checking Amiga Explorer connection ..."
-        # NB: do NOT wrap AE.exe in `timeout` — under WSL Win32 interop that severs its
+        # NB: do NOT wrap AE.exe in `timeout` - under WSL Win32 interop that severs its
         # connection and it reports no volumes. AE has its own serial/TCP timeout anyway.
         connected=0
         for attempt in 1 2 3; do
@@ -243,15 +286,16 @@ if (( DO_UPLOAD )); then
         fi
     fi
 
-    echo ">> deploying core to LIBS: / SYS:Classes/USB / C: / SYS:Prefs ..."
-    (( DRY )) || ensure_dir "SYS:Classes/USB"
+    echo ">> deploying core to LIBS: / LIBS:VHI / DEVS:USBClasses / C: / SYS:Prefs ..."
+    (( DRY )) || ensure_dir "DEVS:USBClasses"
+    (( DRY )) || ensure_dir "LIBS:VHI"
     deploy_classes
     deploy_group "${CORE[@]}"
 
     if (( DO_TOOLS )); then
-        echo ">> deploying per-gadget tools to SYS:Tools ..."
+        echo ">> deploying per-gadget and test tools to SYS:Tools ..."
         (( DRY )) || ensure_dir "SYS:Tools"
-        deploy_group "${GADGET_TOOLS[@]}"
+        deploy_group "${GADGET_TOOLS[@]}" "${TEST_TOOLS[@]}"
     fi
 fi
 
@@ -259,11 +303,11 @@ fi
 if (( DO_UPLOAD )); then
     echo
     if (( DRY )); then
-        echo "dry run — nothing copied."
+        echo "dry run - nothing copied."
     else
         echo "done: $ok copied, $fail failed."
-        echo "Note: poseidon.library / *.class are loaded into memory at boot — reboot"
-        echo "      (or unload the stack and re-run PsdStackLoader / AddUSBClasses) to pick up changes."
+        echo "Note: neptune.library / *.usbclass are loaded into memory at boot - reboot"
+        echo "      (or unload the stack and re-run USBStart / USBAddClasses) to pick up changes."
     fi
 fi
 (( fail == 0 ))

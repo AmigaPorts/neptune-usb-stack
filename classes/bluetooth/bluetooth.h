@@ -45,7 +45,7 @@ struct NepClassBT
     ULONG               ncp_UnitNo;       /* Unit number */
     struct NepBTBase   *ncp_ClsBase;      /* Up linkage */
     struct NepBTDevBase *ncp_DevBase;     /* Device base */
-    struct Library     *ncp_Base;         /* Poseidon base */
+    struct Library     *ncp_Base;         /* neptune.library base */
     struct PsdDevice   *ncp_Device;       /* Up linkage */
     struct PsdConfig   *ncp_Config;       /* Up linkage */
     struct PsdInterface *ncp_Interface;   /* Up linkage */
@@ -76,6 +76,8 @@ struct NepClassBT
 
     struct IOBTHCIReq  *ncp_ReadPending;  /* read IORequest pending */
     struct IOBTHCIReq  *ncp_WritePending; /* write IORequest pending */
+    struct IOBTHCIReq  *ncp_CmdPending;   /* HCI command IORequest pending */
+    struct List         ncp_CmdQueue;     /* List of HCI command requests */
     struct List         ncp_ReadQueue;    /* List of read requests */
     struct List         ncp_WriteQueue;   /* List of write requests */
 
@@ -91,7 +93,7 @@ struct NepClassBT
     struct ClsDevCfg   *ncp_CDC;
 
     struct Library     *ncp_MUIBase;       /* MUI master base */
-    struct Library     *ncp_PsdBase;       /* Poseidon base */
+    struct Library     *ncp_PsdBase;       /* neptune.library base */
     struct Library     *ncp_IntBase;       /* Intuition base */
     struct Task        *ncp_GUITask;       /* GUI Task */
     struct NepClassHid *ncp_GUIBinding;    /* Window of binding that's open */

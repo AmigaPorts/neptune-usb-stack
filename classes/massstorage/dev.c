@@ -14,8 +14,8 @@ DEVBASETYPEPTR devInit(DEVBASETYPEPTR base asm("d0"), BPTR seglist asm("a0"), st
     base->np_Library.lib_Node.ln_Type = NT_DEVICE;
     base->np_Library.lib_Node.ln_Name = DEVNAME;
     base->np_Library.lib_Flags        = LIBF_SUMUSED|LIBF_CHANGED;
-    base->np_Library.lib_Version      = POSEIDON_VERSION;
-    base->np_Library.lib_Revision     = POSEIDON_REVISION;
+    base->np_Library.lib_Version      = NEPTUNE_VERSION;
+    base->np_Library.lib_Revision     = NEPTUNE_REVISION;
     base->np_Library.lib_IdString     = VERSION_STRING;
 
     /* Store segment */
@@ -324,10 +324,7 @@ LONG (devAbortIO)(struct IOStdReq * ioreq asm("a1"), struct NepMSDevBase * base 
             if((ut->ut_State != UTS_FREE) && (ut->ut_IOReq == ioreq))
             {
                 ut->ut_AbortReq = TRUE;
-                if(unit->ncm_Task && unit->ncm_TaskMsgPort)
-                {
-                    Signal(unit->ncm_Task, 1L<<unit->ncm_TaskMsgPort->mp_SigBit);
-                }
+                nWakeTransport(unit);
                 Permit();
                 return(0);
             }

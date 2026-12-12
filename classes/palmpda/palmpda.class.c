@@ -1,8 +1,8 @@
 /*
  *----------------------------------------------------------------------------
- *                         palmpda class for poseidon
+ *                         palmpda class for Neptune
  *----------------------------------------------------------------------------
- *                   By Chris Hodges <chrisly@platon42.de>
+ * Based on the Poseidon palmpda class by Chris Hodges <chrisly@platon42.de>.
  */
 
 #include "debug.h"
@@ -44,6 +44,11 @@ const APTR DevFuncTable[] =
 int libInit(struct NepSerialBase * nh)
 {
     struct NepSerialBase *ret = NULL;
+
+    if(nDevNameTaken(DEVNAME))
+    {
+        return FALSE;
+    }
 
     KPRINTF(10, ("libInit nh: 0x%08lx SysBase: 0x%08lx\n", nh, EXEC_BASE_NAME));
 
@@ -115,7 +120,7 @@ int libExpunge(struct NepSerialBase * nh)
         nh->nh_DevBase->np_Library.lib_OpenCnt--;
         RemDevice((struct Device *) nh->nh_DevBase);
 
-        KPRINTF(5, ("libExpunge: Unloading done! palmpda.class expunged!\n\n"));
+        KPRINTF(5, ("libExpunge: Unloading done! palmpda.usbclass expunged!\n\n"));
     } else {
         KPRINTF(5, ("libExpunge: Could not expunge, LIBF_DELEXP set!\n"));
         return(FALSE);
@@ -181,7 +186,7 @@ struct NepClassSerial * usbAttemptDeviceBinding(struct NepSerialBase *nh, struct
     IPTR vendid;
 
     KPRINTF(1, ("nepSerialAttemptDeviceBinding(%08lx)\n", pd));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_DEVICE, pd,
                     DA_VendorID, &vendid,
@@ -215,7 +220,7 @@ struct NepClassSerial * usbForceDeviceBinding(struct NepSerialBase *nh, struct P
     struct Task *tmptask;
 
     KPRINTF(1, ("nepSerialForceDeviceBinding(%08lx)\n", pd));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_DEVICE, pd,
                     DA_ProductID, &prodid,
@@ -253,7 +258,7 @@ struct NepClassSerial * usbForceDeviceBinding(struct NepSerialBase *nh, struct P
         if(!unitfound)
         {
             /* as units are freed in the expunge-vector, the memory is
-               outside the scope of the poseidon library */
+               outside the scope of neptune.library */
             if(!(ncp = AllocVec(sizeof(struct NepClassSerial), MEMF_PUBLIC|MEMF_CLEAR)))
             {
                 Permit();
@@ -274,7 +279,7 @@ struct NepClassSerial * usbForceDeviceBinding(struct NepSerialBase *nh, struct P
         ncp->ncp_UnitVendorID = vendid;
         Permit();
 
-        psdSafeRawDoFmt(buf, 64, "palmpda.class<%08lx>", ncp);
+        psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx>", ncp);
         ncp->ncp_ReadySignal = SIGB_SINGLE;
         ncp->ncp_ReadySigTask = FindTask(NULL);
         SetSignal(0, SIGF_SINGLE);
@@ -286,7 +291,7 @@ struct NepClassSerial * usbForceDeviceBinding(struct NepSerialBase *nh, struct P
                 ncp->ncp_ReadySigTask = NULL;
                 //FreeSignal(ncp->ncp_ReadySignal);
                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               PSD_BOUND_TXT("This '%s' PDA is hot at %s unit %ld!"),
+                               NEP_BOUND_TXT,
                                devname, nh->nh_DevBase->np_Library.lib_Node.ln_Name,
                                ncp->ncp_UnitNo);
 
@@ -314,7 +319,7 @@ void usbReleaseDeviceBinding(struct NepSerialBase *nh, struct NepClassSerial *nc
     STRPTR devname;
 
     KPRINTF(1, ("nepSerialReleaseDeviceBinding(%08lx)\n", ncp));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         ncp->ncp_ReadySignal = SIGB_SINGLE;
@@ -331,7 +336,7 @@ void usbReleaseDeviceBinding(struct NepSerialBase *nh, struct NepClassSerial *nc
         //FreeSignal(ncp->ncp_ReadySignal);
         psdGetAttrs(PGA_DEVICE, ncp->ncp_Device, DA_ProductName, &devname, TAG_END);
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("'%s' annealed and broke off."),
+                       NEP_RELEASED_TXT,
                        devname);
         /*psdFreeVec(ncp);*/
         CloseLibrary(ps);
@@ -445,7 +450,7 @@ BOOL nLoadClassConfig(struct NepSerialBase *nh)
     {
         return(FALSE);
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -478,7 +483,7 @@ LONG nOpenCfgWindow(struct NepSerialBase *nh)
 {
     struct Library *ps;
     KPRINTF(10, ("Opening GUI...\n"));
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -548,7 +553,7 @@ void nSerialTask()
         if(*nh->nh_CurrentCGC.cgc_Command)
         {
             BOOL launch = TRUE;
-            if(nh->nh_CurrentCGC.cgc_InhibitTask)
+            if(*nh->nh_CurrentCGC.cgc_InhibitTask)
             {
                 if(FindTask(nh->nh_CurrentCGC.cgc_InhibitTask))
                 {
@@ -719,7 +724,7 @@ void nSerialTask()
                     Permit();
                     ioreq->IOSer.io_Actual = psdStreamWrite(ncp->ncp_EPOutStream, ioreq->IOSer.io_Data, ioreq->IOSer.io_Length);
                     ncp->ncp_WritePending = NULL;
-                    ioerr = psdGetStreamError(ncp->ncp_EPInStream);
+                    ioerr = psdGetStreamError(ncp->ncp_EPOutStream);
                     if(ioerr > 0)
                     {
                         ioreq->IOSer.io_Error = SerErr_LineErr;
@@ -782,7 +787,7 @@ struct NepClassSerial * nAllocSerial(void)
     ncp = thistask->tc_UserData;
     do
     {
-        if(!(ncp->ncp_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+        if(!(ncp->ncp_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
         {
             Alert(AG_OpenLib);
             break;
@@ -809,8 +814,7 @@ struct NepClassSerial * nAllocSerial(void)
                         switch(ncp->ncp_ExtConnectInfo.Streams[cnt].FctID)
                         {
                             case MAKE_ID('s','y','n','c'):
-                                psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("Found the hotsync port (%ld).",
-                                       "There's that hotsync port (%ld) we've been looking for!"), cnt+1);
+                                psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Found the hotsync port (%ld).", cnt+1);
                                 ncp->ncp_HotsyncPort = cnt+1;
                                 if(ncp->ncp_ExtConnectInfo.DiffEndPoints)
                                 {
@@ -850,26 +854,22 @@ struct NepClassSerial * nAllocSerial(void)
                                     break;
 
                                 case PALM_FUNCTION_DEBUGGER:
-                                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("PDA also has a debugging port (%ld).",
-                                       "Uuuuh, your PDA has a debugging port (%ld) aswell!"), cnt+1);
+                                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "PDA also has a debugging port (%ld).", cnt+1);
                                     break;
 
                                 case PALM_FUNCTION_HOTSYNC:
-                                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("Found the hotsync port (%ld).",
-                                       "There's that hotsync port (%ld) we've been looking for!"), cnt+1);
+                                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Found the hotsync port (%ld).", cnt+1);
                                     ncp->ncp_HotsyncPort = cnt+1;
                                     ncp->ncp_EPOutNum = cnt+1;
                                     ncp->ncp_EPInNum = cnt+1;
                                     break;
 
                                 case PALM_FUNCTION_CONSOLE:
-                                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("PDA supplies a console port (%ld).",
-                                       "Your PDA supplies a console port (%ld). Nice!"), cnt+1);
+                                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "PDA supplies a console port (%ld).", cnt+1);
                                     break;
 
                                 case PALM_FUNCTION_REMOTE_FILE_SYS:
-                                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("PDA has a remote file system port (%ld).",
-                                       "Holy Cow! There's a remote file system port (%ld)!"), cnt+1);
+                                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "PDA has a remote file system port (%ld).", cnt+1);
                                     break;
 
                                 default:
@@ -936,8 +936,7 @@ struct NepClassSerial * nAllocSerial(void)
                         psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname, "Unable to find endpoints for hotsync port!");
                     }
                 } else {
-                    psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname, psdTxt("No hotsync port found; giving up.",
-                       "Sorry, there's no hotsync port! Giving up!"));
+                    psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname, "No hotsync port found; giving up.");
                 }
                 psdFreePipe(ncp->ncp_EP0Pipe);
             }
@@ -1022,9 +1021,9 @@ void nGUITask()
         nGUITaskCleanup(nh);
         return;
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
-        KPRINTF(10, ("Couldn't open poseidon.library.\n"));
+        KPRINTF(10, ("Couldn't open neptune.library.\n"));
         nGUITaskCleanup(nh);
         return;
     }
@@ -1032,11 +1031,11 @@ void nGUITask()
     nh->nh_App = ApplicationObject,
         MUIA_Application_Title      , (IPTR)libname,
         MUIA_Application_Version    , (IPTR)VERSION_STRING,
-        MUIA_Application_Copyright  , (IPTR)"�2004-2009 Chris Hodges",
+        MUIA_Application_Copyright  , (IPTR)"(C) 2004-2009 Chris Hodges",
         MUIA_Application_Author     , (IPTR)"Chris Hodges <chrisly@platon42.de>",
-        MUIA_Application_Description, (IPTR)"Settings for the palmpda.class",
+        MUIA_Application_Description, (IPTR)"Settings for the " CLASS_NAME,
         MUIA_Application_Base       , (IPTR)"PALMPDA",
-        MUIA_Application_HelpFile   , (IPTR)"HELP:Poseidon.guide",
+        MUIA_Application_HelpFile   , (IPTR)"HELP:Neptune.guide",
         MUIA_Application_Menustrip  , (IPTR)MenustripObject,
             Child, (IPTR)MenuObjectT((IPTR)"Project"),
                 Child, (IPTR)(nh->nh_AboutMI = MenuitemObject,
@@ -1191,7 +1190,7 @@ void nGUITask()
                         {
                             if(retid != MUIV_Application_ReturnID_Quit)
                             {
-                                psdSaveCfgToDisk(NULL, FALSE);
+                                psdSaveCfgToDisk(NULL);
                             }
                             retid = MUIV_Application_ReturnID_Quit;
                         }
@@ -1199,7 +1198,7 @@ void nGUITask()
                     break;
                }
                case ID_ABOUT:
-                    MUI_RequestA(nh->nh_App, nh->nh_MainWindow, 0, NULL, PSD_OK_TXT("Hot stuff!"), VERSION_STRING, NULL);
+                    NEP_CLASS_ABOUT(nh->nh_App, nh->nh_MainWindow);
                     break;
             }
             if(retid == MUIV_Application_ReturnID_Quit)

@@ -1,14 +1,15 @@
 /*
     Copyright (C) 2014-2025, The AROS Development Team. All rights reserved.
 
-    Desc: SuperSpeed USB3.0 hub for Poseidon (based upon hub.h by Chris Hodges <chrisly@platon42.de>)
+    Desc: SuperSpeed USB3.0 hub class for Neptune, based on the Poseidon hubss class
+          (itself based upon hub.h by Chris Hodges <chrisly@platon42.de>)
 */
 
 #ifndef HUBSS_CLASS_H
 #define HUBSS_CLASS_H
 
 #include <exec/exec.h>
-#include <libraries/poseidon.h>
+#include <libraries/neptune.h>
 
 #include <devices/usb_hub.h>
 
@@ -24,8 +25,8 @@ struct NepHubSSBase {
 
 struct NepClassHubSS {
     struct Node             nch_Node;         /* Node linkage */
-    struct NepHubSSBase     *nch_HubBase;      /* hubss.class base */
-    struct Library          *nch_Base;         /* Poseidon base */
+    struct NepHubSSBase     *nch_HubBase;      /* hubss.usbclass base */
+    struct Library          *nch_Base;         /* neptune.library base */
     struct PsdHardware      *nch_Hardware;     /* Up linkage */
     struct PsdDevice        *nch_Device;       /* Up linkage */
     struct PsdConfig        *nch_Config;       /* Up linkage */
@@ -66,7 +67,7 @@ struct NepClassHubSS {
 
 struct NepHubSSMsg {
     struct Message          nhm_Msg;          /* Message body */
-    ULONG                   nhm_MethodID;     /* The method ID (see usbclass.h) */
+    ULONG                   nhm_MethodID;     /* The method ID (see neptune_class.h) */
     IPTR                    *nhm_Params;       /* Pointer to parameters of the method (all of them!) */
     IPTR                    nhm_Result;       /* Result of call */
 };

@@ -1,8 +1,8 @@
 /*
  *----------------------------------------------------------------------------
- *                         bootkeyboard class for poseidon
+ *                         bootkeyboard class for Neptune
  *----------------------------------------------------------------------------
- *                   By Chris Hodges <chrisly@platon42.de>
+ * Based on the Poseidon bootkeyboard class by Chris Hodges <chrisly@platon42.de>.
  */
 
 #include "debug.h"
@@ -65,7 +65,7 @@ struct NepClassHid * bootkbd_AttemptInterfaceBinding(struct NepHidBase *nh, stru
     IPTR proto;
 
     KPRINTF(1, ("nepHidAttemptInterfaceBinding(%08lx)\n", pif));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_Class, &ifclass,
@@ -94,7 +94,7 @@ struct NepClassHid * bootkbd_ForceInterfaceBinding(struct NepHidBase *nh, struct
     struct Task *tmptask;
 
     KPRINTF(1, ("nepHidAttemptInterfaceBinding(%08lx)\n", pif));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         if((nch = psdAllocVec(sizeof(struct NepClassHid))))
         {
@@ -104,7 +104,7 @@ struct NepClassHid * bootkbd_ForceInterfaceBinding(struct NepHidBase *nh, struct
 
             bootkbd_LoadClassConfig(nh);
 
-            psdSafeRawDoFmt(buf, 64, "bootkeyboard.class<%08lx>", nch);
+            psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx>", nch);
             nch->nch_ReadySignal = SIGB_SINGLE;
             nch->nch_ReadySigTask = FindTask(NULL);
             SetSignal(0, SIGF_SINGLE);
@@ -119,7 +119,7 @@ struct NepClassHid * bootkbd_ForceInterfaceBinding(struct NepHidBase *nh, struct
                     psdGetAttrs(PGA_CONFIG, pc, CA_Device, &pd, TAG_END);
                     psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
                     psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                   PSD_BOUND1_TXT("I've got my fingers on '%s'!"),
+                                   NEP_BOUND1_TXT,
                                    devname);
 
                     CloseLibrary(ps);
@@ -145,7 +145,7 @@ void bootkbd_ReleaseInterfaceBinding(struct NepHidBase *nh, struct NepClassHid *
     STRPTR devname;
 
     KPRINTF(1, ("nepHidReleaseInterfaceBinding(%08lx)\n", nch));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         nch->nch_ReadySignal = SIGB_SINGLE;
@@ -164,7 +164,7 @@ void bootkbd_ReleaseInterfaceBinding(struct NepHidBase *nh, struct NepClassHid *
         psdGetAttrs(PGA_CONFIG, pc, CA_Device, &pd, TAG_END);
         psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("I lost my keys to '%s'!"),
+                       NEP_RELEASED_TXT,
                        devname);
         psdFreeVec(nch);
         CloseLibrary(ps);
@@ -277,7 +277,7 @@ BOOL bootkbd_LoadClassConfig(struct NepHidBase *nh)
     {
         return(FALSE);
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -312,7 +312,7 @@ LONG nOpenCfgWindow(struct NepHidBase *nh)
 {
     struct Library *ps;
     KPRINTF(10, ("Opening GUI...\n"));
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -832,7 +832,7 @@ struct NepClassHid * bootkbd_AllocHid(void)
     nch = thistask->tc_UserData;
     do
     {
-        if(!(nch->nch_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+        if(!(nch->nch_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
         {
             Alert(AG_OpenLib);
             break;
@@ -863,11 +863,12 @@ struct NepClassHid * bootkbd_AllocHid(void)
             {
                 if(!OpenDevice("input.device", 0, (struct IORequest *) nch->nch_InpIOReq, 0))
                 {
-                    nch->nch_InputBase = (struct Library *) nch->nch_InpIOReq->io_Device;
                     /* IND_ADDEVENT (V47) also drives input.device's own qualifier state,
                        which is what the ROM boot menu samples (ALT = debug boot shell),
-                       and gives held keys input.device's own repeat. */
-                    nch->nch_InpCmd = (nch->nch_InputBase->lib_Version >= 47) ? IND_ADDEVENT : IND_WRITEEVENT;
+                       and gives held keys input.device's own repeat.
+                       Only if the device lists it in its NSD query (nInputHasAddEvent,
+                       common.h): input.device 50.x is V50 but has another command 24. */
+                    nch->nch_InpCmd = nInputHasAddEvent(nch->nch_InpIOReq) ? IND_ADDEVENT : IND_WRITEEVENT;
                     if((nch->nch_TaskMsgPort = CreateMsgPort()))
                     {
                         if((nch->nch_EP0Pipe = psdAllocPipe(nch->nch_Device, nch->nch_TaskMsgPort, NULL)))
@@ -971,9 +972,9 @@ void bootkbd_GUITask()
         bootkbd_GUITaskCleanup(nh);
         return;
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
-        KPRINTF(10, ("Couldn't open poseidon.library.\n"));
+        KPRINTF(10, ("Couldn't open neptune.library.\n"));
         bootkbd_GUITaskCleanup(nh);
         return;
     }
@@ -981,11 +982,11 @@ void bootkbd_GUITask()
     nh->nh_App = ApplicationObject,
         MUIA_Application_Title      , (IPTR)libname,
         MUIA_Application_Version    , (IPTR)VERSION_STRING,
-        MUIA_Application_Copyright  , (IPTR)"�2002-2009 Chris Hodges",
+        MUIA_Application_Copyright  , (IPTR)"(C) 2002-2009 Chris Hodges",
         MUIA_Application_Author     , (IPTR)"Chris Hodges <chrisly@platon42.de>",
-        MUIA_Application_Description, (IPTR)"Settings for the bootkeyboard.class",
+        MUIA_Application_Description, (IPTR)"Settings for the " CLASS_NAME,
         MUIA_Application_Base       , (IPTR)"BOOTKEYBOARD",
-        MUIA_Application_HelpFile   , (IPTR)"HELP:Poseidon.guide",
+        MUIA_Application_HelpFile   , (IPTR)"HELP:Neptune.guide",
         MUIA_Application_Menustrip  , (IPTR)MenustripObject,
             Child, (IPTR)MenuObjectT((IPTR)"Project"),
                 Child, (IPTR)(nh->nh_AboutMI = MenuitemObject,
@@ -1158,7 +1159,7 @@ void bootkbd_GUITask()
                         {
                             if(retid != MUIV_Application_ReturnID_Quit)
                             {
-                                psdSaveCfgToDisk(NULL, FALSE);
+                                psdSaveCfgToDisk(NULL);
                             }
                             retid = MUIV_Application_ReturnID_Quit;
                         }
@@ -1166,7 +1167,7 @@ void bootkbd_GUITask()
                     break;
 
                 case ID_ABOUT:
-                    MUI_RequestA(nh->nh_App, nh->nh_MainWindow, 0, NULL, PSD_OK_TXT("Amazing!"), VERSION_STRING, NULL);
+                    NEP_CLASS_ABOUT(nh->nh_App, nh->nh_MainWindow);
                     break;
             }
             if(retid == MUIV_Application_ReturnID_Quit)

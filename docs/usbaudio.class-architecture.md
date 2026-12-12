@@ -1,670 +1,403 @@
-# usbaudio.class — Architecture (reverse-engineered)
+# usbaudio.usbclass - Architecture
 
-> Scope: the **`usbaudio.class`** USB Audio class driver. This is a *consumer* of
-> `poseidon.library` (the stack core — see
-> [poseidon.library-architecture.md](poseidon.library-architecture.md)) on its lower edge and a
-> *provider* to `ahi.device` (the Amiga audio system) on its upper edge. Familiarity with the
-> core doc's §7 (class-driver binding) and §5 (RT-ISO / pipes) helps.
+> **Scope:** `usbaudio.usbclass`, the USB Audio Class 1.0 driver, and `usbaudio.audio`, the AHI
+> sub-driver built into the same binary. It is a client of `neptune.library`; read
+> [neptune.library-architecture.md](neptune.library-architecture.md) first (class binding §5.5,
+> lock borrowing §4.2, disconnect §5.4). The clock-driven iso hooks a context HCD runs the streams
+> on are in [neptune-context-hcd-abi.md](neptune-context-hcd-abi.md) §10.3. The sibling
+> [usbvideo.class-architecture.md](usbvideo.class-architecture.md) follows the same binding and
+> RT-ISO patterns.
 >
-> Sources reverse-engineered: `classes/audio/usbaudio.class.c` (~3.9k lines),
-> `classes/audio/usbaudio.h`, `classes/audio/usbaudio.class.h`, the shared class skeleton
-> `classes/class_main.c`, and the headers `include/devices/usb_audio.h` (USB Audio Class 1.0
-> descriptors), `include/devices/usbhardware.h` (RT-ISO transport), plus the AHI SDK headers
-> `<devices/ahi.h>` / `<libraries/ahi_sub.h>`. Line numbers are indicative.
+> This document describes structure, behaviour and the rules that keep it correct. It names
+> functions as anchors; the code (`classes/audio/`) is the reference for field layouts, buffer
+> sizes, timings and retry counts.
 
 ---
 
-## Table of contents
+## 1. Purpose
 
-1. [What this driver is](#1-what-this-driver-is)
-2. [Layering](#2-layering)
-3. [The dual-library structure](#3-the-dual-library-structure)
-4. [Object model](#4-object-model)
-5. [Binding lifecycle](#5-binding-lifecycle)
-6. [USB-Audio descriptor parsing and the topology model](#6-usb-audio-descriptor-parsing-and-the-topology-model)
-7. [AHI mode registration and realization](#7-ahi-mode-registration-and-realization)
-8. [The AHI sub-driver ABI](#8-the-ahi-sub-driver-abi)
-9. [The live isochronous data path](#9-the-live-isochronous-data-path)
-10. [The control path — volume and selectors](#10-the-control-path--volume-and-selectors)
-11. [Config GUI and persistence](#11-config-gui-and-persistence)
-12. [End-to-end: attach, play, detach](#12-end-to-end-attach-play-detach)
-13. [State machines](#13-state-machines)
-14. [Notable quirks and refactoring hazards](#14-notable-quirks-and-refactoring-hazards)
-15. [Appendix — maps and indexes](#15-appendix--maps-and-indexes)
+`usbaudio.usbclass` turns a USB Audio device into an AHI sound card. It has four jobs:
 
----
+1. **Understand the device.** Bind the Audio Control interface, read the formats of its
+   AudioStreaming interfaces and the unit graph (terminals, feature, selector, mixer and other
+   units) that connects them.
+2. **Publish modes.** Offer each usable format to AHI as an audio mode, with the volume, input and
+   output controls the graph provides.
+3. **Stream.** When a program opens a mode, select the alternate setting that carries bandwidth and
+   move PCM between AHI's mixer and the isochronous endpoint through RT-ISO hooks, converting the
+   sample format and pacing the stream at the mix rate.
+4. **Apply controls.** Turn AHI's volume, gain, monitor, input and output settings into USB Audio
+   class requests.
 
-## 1. What this driver is
-
-`usbaudio.class` bridges a **USB Audio Class 1.0** device to **AHI**, the Amiga retargetable
-audio API. It does three jobs:
-
-1. **Binds** the USB Audio *Control* interface through the standard Poseidon class protocol
-   (`UCM_*` methods), and parses the device's audio *topology* (terminals, feature units,
-   selectors) and its *streaming* formats.
-2. **Publishes** each usable streaming format as an **AHI audio mode** in the system AHI mode
-   database, so any AHI application sees "USB audio" output/record modes.
-3. **Streams** PCM between AHI's software mixer and the device's isochronous endpoint, using
-   Poseidon's **RT-ISO** (real-time isochronous) handler mechanism, with format conversion and
-   sample-rate matching.
-
-The defining structural feature is that it is **two Exec libraries in one binary** (§3): the
-Poseidon class (`NepAudioBase`) and an embedded AHI sub-driver named `usbaudio.audio`
-(`NepAudioSubLibBase`).
-
-It targets **USB Audio 1.0 only** (`bcdADC == 0x0100`); 2.0 devices are declined. It is a
-**post-mixing** AHI driver (`AHISF_MIXING`): AHI does channel mixing in software and hands this
-driver a finished buffer to convert and ship.
+It binds at the **interface** level, on the Audio Control interface of a USB Audio 1.0 device
+(`bcdADC` 0x0100); 2.0 devices are declined. It is a post-mixing AHI driver (`AHISF_MIXING`): AHI
+mixes every channel in software and the driver converts and ships the result.
 
 ---
 
-## 2. Layering
+## 2. Context
 
 ```mermaid
 flowchart TB
-    APP["audio application"]
-    AHI["ahi.device, software mixer"]
-    subgraph UAC["usbaudio.class binary"]
-        CLS["class side, NepAudioBase"]
-        AUD["AHI sub-driver, usbaudio.audio"]
+    APP["AHI programs"]
+    AHI["ahi.device - mode database, software mixer"]
+    subgraph BIN["usbaudio.usbclass binary"]
+        CLS["class side - usbclass methods, binding task, GUI"]
+        SUB["usbaudio.audio - AHI sub-driver vectors"]
     end
-    PS["poseidon.library"]
-    HCD["HCD device, e.g. xhci.device"]
-    DEV[("USB audio device")]
+    CORE["neptune.library"]
+    HCD["HCD - RT-ISO engine or clock-driven iso hooks"]
 
     APP --> AHI
-    AHI -->|"AHI mode + subLib* vectors"| AUD
-    AUD --- CLS
-    CLS -->|"bind, descriptors, EP0 control, RT-ISO"| PS
-    AUD -->|"RT-ISO isochronous streaming"| PS
-    PS -->|"IOUsbHWReq, UHCMD_*"| HCD
-    HCD --> DEV
+    AHI -->|"AHIsub_* calls, tags carry AHIDB_NepAudioMode"| SUB
+    CLS -->|"AHI_AddAudioMode, AHI_RemoveAudioMode"| AHI
+    CORE -->|"UCM_* methods"| CLS
+    CLS -->|"descriptors, EP0 class requests"| CORE
+    SUB -->|"alternate settings, RT-ISO handlers"| CORE
+    CORE -->|"iso handler ops"| HCD
+    HCD -->|"per-interval request and done hooks"| SUB
+    CORE -.->|"release hook on unplug"| SUB
 ```
 
-The class sits between two subsystems and speaks a different protocol to each:
-
-* **Down to `poseidon.library`** — the `psd*` API: `usbGetAttrs`/`psdFindInterface`/
-  `psdFindDescriptor` (topology), `psdAllocPipe`/`psdDoPipe` (EP0 class requests), and
-  `psdAllocRTIsoHandler`/`psdStartRTIso` (isochronous streaming). It *implements* the
-  `usbclass` ABI (`usbGetAttrsA`/`usbSetAttrsA`/`usbDoMethodA`) that the core calls.
-* **Up to `ahi.device`** — the AHI **sub-driver** ABI (`<libraries/ahi_sub.h>`): the 19
-  `subLib*` vectors AHI calls to allocate/start/stop/query a mode, plus `AHI_AddAudioMode` to
-  register modes. It opens `ahi.device` *per binding* to register its modes.
+- **Downwards** it uses only the library: descriptor lookup, EP0 pipes for class requests and
+  `psdSetAltInterface`, and RT-ISO handlers (`psdAllocRTIsoHandler`, `psdStartRTIso`). The library
+  maps RT-ISO onto `UHCMD_ADDISOHANDLER` & co. on a legacy HCD and onto the iso hook ops on a
+  context HCD, passing the class's `IOUsbHWRTIso` block as hook object so the hooks run unchanged.
+- **Upwards** it implements the `usbclass` method set the library calls and the AHI sub-driver
+  vectors of `<libraries/ahi_sub.h>` that ahi.device calls. The class config window is opened from
+  the Neptune USB prefs editor.
+- **Sideways** it opens ahi.device per binding (`AHI_NO_UNIT`), only to add and remove its modes in
+  the AHI mode database.
 
 ---
 
-## 3. The dual-library structure
+## 3. Building blocks
 
-`usbaudio.class` is simultaneously **two Exec libraries** built from one binary:
-
-| Library | Base struct | `ln_Name` | Role |
-|---|---|---|---|
-| Poseidon USB class | `NepAudioBase` (`usbaudio.h:144`) | `usbaudio.class` | implements the `usbclass` ABI + MUI GUI |
-| AHI sub-driver | `NepAudioSubLibBase` (`usbaudio.h:210`) | `usbaudio.audio` | implements the AHI `ahi_sub` ABI (19 vectors) |
-
-```mermaid
-flowchart LR
-    subgraph BIN["one binary"]
-        CLASS["NepAudioBase, ln_Name usbaudio.class<br/>usbclass ABI plus MUI GUI"]
-        AUDLIB["NepAudioSubLibBase, ln_Name usbaudio.audio<br/>AHI ahi_sub ABI, 19 vectors"]
-    end
-    CLASS -->|"libInit: MakeLibrary then AddLibrary"| AUDLIB
-    PS["poseidon.library"] -->|"usbDoMethod UCM_*"| CLASS
-    AHI["ahi.device"] -->|"OpenLibrary usbaudio.audio, then subLib* calls"| AUDLIB
-    CLASS -->|"psd* API, RT-ISO, EP0 control"| PS
-    AUDLIB -.->|"shares address space, AHIDB_NepAudioMode pointer"| CLASS
-```
-
-**How the second library is born** (`libInit`, `usbaudio.class.c:59`). After opening
-`utility.library`, the class calls `MakeLibrary(SubLibFuncTable, NULL, subLibInit,
-sizeof(NepAudioSubLibBase), NULL)` (`:78`), which allocates the jump-table + data regions, builds
-the `_LVO` vectors from `SubLibFuncTable[]` (`:23`), and runs `subLibInit` (`:2376`). It then sets
-`nh_SubLibBase->nas_ClsBase = nh`, **`AddLibrary`**s the new base into the Exec library list under
-the name `usbaudio.audio` (`:87`), and bumps its open count so it can't be expunged while the
-class is resident.
-
-**The load-bearing trick:** because the sub-lib is `AddLibrary`'d as `usbaudio.audio`, when AHI
-later wants the driver named `"usbaudio"` (the `AHIDB_Driver` string), its
-`OpenLibrary("usbaudio.audio", …)` resolves to **this in-memory node** instead of loading a file
-from `DEVS:AHI/`. The AHI sub-driver therefore lives *inside* the USB class binary and **shares
-its address space** — which is what makes the `AHIDB_NepAudioMode` pointer bridge (§7) work. No
-separate `.audio` file is shipped.
-
-The two bases cross-link: `NepAudioBase.nh_SubLibBase` → sub-lib; `NepAudioSubLibBase.nas_ClsBase`
-→ class; each `NepAudioMode.nam_SubLibBase` caches the sub-lib too. Teardown is driven by the
-class's `libExpunge` (`:109`), which frees all bindings/modes and `RemLibrary`s the sub-lib.
-
----
-
-## 4. Object model
-
-```mermaid
-flowchart TD
-    BASE["NepAudioBase — usbaudio.class library base"]
-    SUB["NepAudioSubLibBase — usbaudio.audio AHI sub-driver"]
-    BASE -->|nh_SubLibBase| SUB
-    SUB -->|nas_ClsBase| BASE
-    BASE --> UNITS["nh_Units : list of NepClassAudio"]
-    UNITS --> NCH["NepClassAudio — one bound AC interface = one AHI unit"]
-    NCH --> MODES["nch_AudioModes : list of NepAudioMode"]
-    NCH --> AUNITS["nch_AudioUnits : list of NepAudioUnit"]
-    NCH --> TASK["nch_Task — per-binding subtask (nAudioTask)"]
-    NCH --> AHIREQ["nch_AHIReq — opens ahi.device per binding"]
-    MODES --> NAM["NepAudioMode — one AHI mode (playback or record)"]
-    AUNITS --> NAU["NepAudioUnit — one AC topology node"]
-    NAM -->|nam_Sibling| NAM2["sibling NepAudioMode (full-duplex pair)"]
-    NAM -->|nam_RootUnit| NAU
-    NAM -.->|"registered into"| AHIDB["AHI mode DB (AHIDB_NepAudioMode back-pointer)"]
-```
-
-* **`NepClassAudio`** = one **binding** = one bound USB Audio Control interface = one AHI "unit"
-  (`nch_UnitNo`). Holds the per-binding subtask, the EP0 control pipe, the AHI device handle, and
-  the two lists below. **Cached across re-plug:** it is freed only in `libExpunge`, so its parsed
-  modes survive a release/re-bind.
-* **`NepAudioMode`** = one **AHI mode** = one usable streaming format (one streaming alt-setting).
-  Carries the USB realization state (alt-interface, iso endpoint, RT-ISO handler), the format
-  (resolution/channels/frame size), the supported-frequency list, the double-buffers and clock
-  fields, and `nam_Sibling` linking a playback mode to its record mode for full-duplex.
-* **`NepAudioUnit`** = one **USB-Audio topology node** (Input/Output Terminal, Feature, Selector,
-  Mixer, …) with graph adjacency (`nau_InputUnit[]`/`nau_OutputUnit[]`) and the discovered
-  control info (`nau_VolumeUnit`, `nau_VolCtrlMask`, min/max dB).
-
----
-
-## 5. Binding lifecycle
-
-The class implements the `usbclass` ABI via the shared skeleton (`class_main.c`): the LVO table
-exposes `usbGetAttrsA`/`usbSetAttrsA`/`usbDoMethodA`. `usbDoMethodA` (`:455`) is the method
-dispatcher the core calls:
-
-| `UCM_*` method | Action |
-|---|---|
-| `UCM_AttemptInterfaceBinding` | `usbAttemptInterfaceBinding` — validate, then bind |
-| `UCM_ForceInterfaceBinding` | `usbForceInterfaceBinding` — bind without the class-code check |
-| `UCM_ReleaseInterfaceBinding` | `usbReleaseInterfaceBinding` — tear down |
-| `UCM_OpenCfgWindow` | `nOpenCfgWindow` — spawn the MUI prefs GUI |
-| `UCM_ConfigChangedEvent` | `nLoadClassConfig` — reload IFF prefs |
-| `UCM_AttemptSuspendDevice` | refuse (FALSE) **while audio is playing** (`nch_CurrentMode` set), else allow |
-| `UCM_AttemptResumeDevice` | signal the subtask, return TRUE |
-
-`usbGetAttrsA` answers `UGA_CLASS` queries: `UCCA_Priority = 0`, description "USB Audio Streaming
-Interface class", `UCCA_HasClassCfgGUI = TRUE`, `UCCA_SupportsSuspend = TRUE`,
-`UCCA_AfterDOSRestart = FALSE`.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant PS as poseidon core
-    participant CLS as usbaudio.class dispatcher
-    participant FB as usbForceInterfaceBinding
-    participant T as nAudioTask subtask
-
-    PS->>CLS: usbDoMethodA UCM_AttemptInterfaceBinding, pif
-    CLS->>CLS: nVerifyAudioStreamDevice, AC class and ADC 1.0 and has AS sibling
-    CLS->>FB: usbForceInterfaceBinding nh pif
-    note over FB: allocate or reuse NepClassAudio, add to nh_Units,<br/>arm ready handshake
-    FB->>T: psdSpawnSubTask nAudioTask, pass nch via tc_UserData
-    note over FB: psdBorrowLocksWait on the ready signal
-    T->>T: nAllocAudio, open ahi.device, alloc EP0 pipe
-    T->>T: nExamineAudioDescriptors, build NepAudioMode list
-    T->>T: nExamineAudioUnits, build NepAudioUnit graph
-    T->>T: nAddAudioModes, AHI_AddAudioMode for each playback mode
-    T-->>FB: signal ready, nch_Task non-NULL means success
-    FB-->>PS: binding pointer nch
-    note over T: service loop, nch_UpdateFlags drive EP0 SET_CUR
-```
-
-Key points:
-
-* **Bindability test** (`nVerifyAudioStreamDevice`, `:162`): the interface must be
-  `AUDIO_CLASSCODE` + `AUDIO_CTRL_SUBCLASS` (it binds the **Audio Control** interface, not the
-  streaming interfaces), the class-specific AC header must report `bcdADC == 0x0100`, and at least
-  one of the AudioStreaming interfaces it collects (`bInCollection`/`baInterfaceNr[]`) must exist.
-* **Subtask handshake**: the binding object is created in the caller's context, but all device IO
-  runs in a dedicated `nAudioTask` subtask. `usbForceInterfaceBinding` spawns it via
-  `psdSpawnSubTask` and blocks in `psdBorrowLocksWait` until the subtask signals back; success is
-  read from `nch_Task != NULL` (the subtask sets it only after `nAllocAudio` fully succeeds). This
-  is the standard Poseidon "make the async bind synchronous" pattern (core doc §10 borrow-lock).
-* **`nAllocAudio`** (`:1968`, subtask context): opens `poseidon.library`, opens **`ahi.device`
-  per binding** (`nch_AHIReq`), allocates the EP0 control pipe, then parses descriptors
-  (`nExamineAudioDescriptors` → modes; `nExamineAudioUnits` → unit graph) and registers modes
-  (`nAddAudioModes`).
-* **Release** (`usbReleaseInterfaceBinding`, `:351`): sets `nch_DenyRequests`, removes the binding
-  from `nh_Units`, signals the subtask `SIGBREAKF_CTRL_C`, and waits for `nch_Task` to clear
-  (`nFreeAudio` removes the AHI modes, frees the units/pipe, closes `ahi.device`). The `nch`
-  struct and its mode list are **not** freed here — only in `libExpunge` — preserving them for a
-  later re-plug.
-
----
-
-## 6. USB-Audio descriptor parsing and the topology model
-
-Parsing runs in two stages from `nAllocAudio`: `nExamineAudioDescriptors` builds the **mode list**
-(streaming formats), then `nExamineAudioUnits` builds the **unit graph** (control topology) and
-links the two.
-
-### 6.1 Mode list — `nExamineAudioDescriptors` (`:1015`)
-
-Walks each AudioStreaming alt-setting's class-specific descriptors:
-`UDST_AUDIO_STREAM_GENERAL` (format tag, `bTerminalLink`) and `UDST_AUDIO_STREAM_FMT_TYPE`
-(Type-I PCM only). For each usable format it allocates a `NepAudioMode` and fills:
-`nam_NumChannels`×`nam_Resolution` → `nam_SampleType` (`AHIST_M8S/M16S/M32S/S8S/S16S/S32S`;
-24-bit has no AHI representation), `nam_FrameSize`/`nam_SampleSize` from the format descriptor,
-freq/pitch-control flags from the endpoint descriptor, and the supported-frequency list
-(`nam_FreqArray[64]`) — discrete from `bSamFreqType`, or a continuous range intersected with a
-common-rates table, **clamped to ≤64 kHz** because AHI represents frequency in 16 bits.
-`nam_TerminalID = bTerminalLink` is the key matched against the unit graph. The mode-ID base is
-set here: `AHI_USB_MODE_BASE + (nch_UnitNo << 12)`, with each mode getting the next sequential ID.
-
-### 6.2 Unit graph — `nExamineAudioUnits` (`:1344`)
-
-A `NepAudioUnit` is created per class-specific AC descriptor (terminals, feature, selector, mixer,
-processing, extension), in five stages:
-
-1. **Allocate** one unit per descriptor (`nau_Type`, `nau_UnitID`, raw `nau_Descriptor`).
-2. **Connect edges** (`nFindAndConnectAudioUnit`) from each unit's `bSourceID`(s) — wiring
-   `nau_InputUnit[]`/`nau_OutputUnit[]` bidirectionally (capped at 8).
-3. **Channel/terminal attributes** — `nau_TermType`, `nau_OutChannels`, `nau_ChannelCfg`; a
-   *streaming* terminal (`UAUTT_STREAMING`) sets `nau_RootUnit = self` and links the matching
-   `NepAudioMode` (a streaming **Input** Terminal → playback mode `nam_IsInput = FALSE`; a
-   streaming **Output** Terminal → record mode `nam_IsInput = TRUE`).
-4. **Flow propagation** — `nFlowUp`/`nFlowDown` recurse the graph from terminals, propagating
-   `nau_RootUnit` and building human-readable `nau_Name`s; `nFlowUpToUSBSource`/
-   `nFlowDownToUSBSink` tag every node with the USB streaming terminal it comes from
-   (`nau_SourceUnit`) or goes to (`nau_SinkUnit`).
-5. **Control discovery** — for each Feature Unit, decode the per-channel control bitmaps and
-   classify by graph position: rooted at a USB *input* stream → **master volume**; flows to a USB
-   stream → **input gain**; otherwise → **monitor**. Build `nau_VolCtrlMask` (master/left/right)
-   and query the dB range over EP0 (`GET_MIN`/`GET_MAX` on the feature unit). Selector units attach
-   to their chain's sink (`nau_SelectorUnit`). Finally, **record↔playback modes are paired** by
-   matching resolution/channels/frame-size/frequency and cross-linked via `nam_Sibling`
-   (enabling full-duplex).
-
-```mermaid
-flowchart LR
-    subgraph PLAY["playback chain — USB to speaker"]
-        IT1["USB streaming Input Terminal"]
-        FU1["Feature Unit, master volume"]
-        OT1["Speaker Output Terminal"]
-        IT1 --> FU1 --> OT1
-    end
-    subgraph REC["record chain — mic to USB"]
-        IT2["Microphone Input Terminal"]
-        FU2["Feature Unit, input gain"]
-        OT2["USB streaming Output Terminal"]
-        IT2 --> FU2 --> OT2
-    end
-    IT1 -.->|nau_RootUnit| MP["NepAudioMode playback, nam_IsInput false"]
-    OT2 -.->|nau_RootUnit| MR["NepAudioMode record, nam_IsInput true"]
-    MP -. nam_Sibling .- MR
-```
-
----
-
-## 7. AHI mode registration and realization
-
-There are two distinct phases — **declarative registration** at attach time, and **imperative
-realization** when an application actually opens a mode.
-
-### 7.1 Registration — `nAddAudioModes` (`:1902`, at attach)
-
-Called from `nAllocAudio`. For each **playback** mode (record is exposed via the full-duplex
-sibling, not as its own AHI mode) it builds an AHI mode name and a tag list and calls
-`AHI_AddAudioMode`:
-
-| Tag | Value |
-|---|---|
-| `AHIDB_AudioID` | `nam_AHIModeID` (`0x003b0000 + (unit << 12) + n`) |
-| `AHIDB_Name` | e.g. "DevName: HiFi 24 bit stereo (6 bpf)" |
-| `AHIDB_Driver` | `"usbaudio"` → resolves to the `usbaudio.audio` sub-lib |
-| `AHIDB_Volume` / `Panning` / `Stereo` / `HiFi` | capability flags from the topology |
-| **`AHIDB_NepAudioMode`** | `(IPTR) nam` — raw back-pointer to the `NepAudioMode` |
-
-**The `AHIDB_NepAudioMode` bridge** (`AHIDB_UserBase+0`): the raw `NepAudioMode *` is stored in
-the AHI mode database. Because the sub-driver shares the class's address space (§3), when AHI later
-calls `subLibAllocAudio`/`subLibGetAttr` with the mode's tag list, the driver recovers its object
-with `GetTagData(AHIDB_NepAudioMode, …)` — no lookup table, just a pointer round-tripped through
-AHI. Modes are removed in `nFreeAudio` via `AHI_RemoveAudioMode`.
-
-Registration reserves **no** USB bandwidth — the device stays in its zero-bandwidth alt-setting.
-
-### 7.2 Realization — `nSelectAudioMode` (`:2976`, at AHI open)
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant APP as audio application
-    participant AHI as ahi.device
-    participant SUB as usbaudio.audio sub-driver
-    participant NS as nSelectAudioMode
-    participant DEV as USB device via poseidon
-
-    APP->>AHI: AHI_AllocAudio, a USB mode id
-    AHI->>SUB: subLibAllocAudio, tags carry AHIDB_NepAudioMode
-    SUB->>SUB: recover nam via GetTagData AHIDB_NepAudioMode
-    SUB->>NS: nSelectAudioMode nam
-    NS->>DEV: psdSetAltInterface to the bandwidth alt-setting
-    NS->>DEV: EP0 SET_CUR sampling frequency, class request
-    NS->>DEV: psdAllocRTIsoHandler on the iso endpoint
-    SUB->>SUB: size buffers, install player int, pick conversion hook
-    SUB-->>AHI: AHISF_MIXING and capability flags
-    APP->>AHI: start playback
-    AHI->>SUB: subLibStart AHISF_PLAY
-    SUB->>DEV: psdStartRTIso, streaming begins
-```
-
-`nSelectAudioMode` is where a mode is physically programmed onto the device: switch to the
-bandwidth-bearing alt-interface (`psdSetAltInterface(nam_Interface)`), find the iso endpoint,
-program the sampling frequency over EP0 (`SET_CUR(SAMPLING_FREQ_CONTROL)`), and
-`psdAllocRTIsoHandler` on the endpoint (installing the data-path hooks of §9). `subLibFreeAudio`
-reverses this, switching back to the **zero-bandwidth** alt-setting (`nam_ZeroBWIF`) so an idle
-device reserves no USB isochronous bandwidth.
-
----
-
-## 8. The AHI sub-driver ABI
-
-`SubLibFuncTable[]` (`:23`) is the LVO vector array. Entries 0–3 are the Exec life-cycle vectors
-(`subLibOpen/Close/Expunge/Reserved`); entries 4–18 are the AHI `ahi_sub` ABI:
-
-| Vector | AHI meaning | What it does here |
+| Block | Responsibility | Anchors |
 |---|---|---|
-| `subLibAllocAudio` | claim hardware for a mode | recover `nam`, open poseidon/timer/EP0, `nSelectAudioMode`, size buffers, install player int + conversion hook; set `AHISF_MIXING\|KNOWSTEREO\|KNOWHIFI` (+`CANRECORD` if a record sibling) |
-| `subLibFreeAudio` | release hardware | stop+free RT-ISO, free buffers, **revert to zero-bandwidth alt-interface**, close everything |
-| `subLibDisable` / `subLibEnable` | bracket the audio interrupt | **no-ops** (the data path runs on the RT-ISO/USB interrupt + a soft-int, not a driver-owned IRQ) |
-| `subLibStart` | begin streaming | `psdStartRTIso` (or `Cause` the fallback player); start the record sibling on `AHISF_RECORD` |
-| `subLibUpdate` | player frequency changed | recompute `nam_PlayerFrac` |
-| `subLibStop` | halt streaming | `psdStopRTIso` (or abort the fallback timer) |
-| `subLibSetVol`/`SetFreq`/`SetSound`/`SetEffect`/`LoadSound`/`UnloadSound` | per-channel mixing ops | **stubs** returning `AHIS_UNKNOWN` — AHI does the mixing; this driver only consumes the finished buffer |
-| `subLibGetAttr` | query mode capabilities | answer `AHIDB_Bits`, the frequency list, record/full-duplex flags, and volume/gain/monitor ranges + input/output names from the `NepAudioUnit` graph |
-| `subLibHardwareControl` | live mixer/monitor/input/output controls | store the value, set a `nch_UpdateFlags` bit, and `Signal` the class subtask (the actual USB `SET_CUR` is issued there — §10) |
-
-`subLibInit`/`Open`/`Close`/`Expunge` are the standard Exec library life-cycle for the
-`usbaudio.audio` base (version `AHI_SUB_LIB_VERSION = 4`); its seglist is NULL (created by
-`MakeLibrary`, not `LoadSeg`), so real teardown is driven by the class's `RemLibrary`.
+| **Class base** | List of bindings; creates and owns the sub-driver library | `NepAudioBase`, `libInit`, `libExpunge` |
+| **AHI sub-driver** | Second Exec library, `MakeLibrary`'d from a vector table and `AddLibrary`'d as `usbaudio.audio` at class init | `NepAudioSubLibBase`, `SubLibFuncTable`, `subLibInit` |
+| **Binding** | One bound Audio Control interface: binding task, EP0 pipe, ahi.device handle, mode and unit lists, pending control updates | `NepClassAudio`, `usbForceInterfaceBinding`, `usbReleaseInterfaceBinding` |
+| **Binding task** | Allocates and frees the binding's resources; after bind, the only issuer of control requests | `nAudioTask`, `nAllocAudio`, `nFreeAudio` |
+| **Mode** | One streaming format: rates, endpoint, RT-ISO handler, buffers, player clock, ports | `NepAudioMode`, `nExamineAudioDescriptors`, `nRecMode` |
+| **Unit graph** | A node per terminal or unit, edges from source IDs, tags for the USB stream each node serves, control discovery | `NepAudioUnit`, `nExamineAudioUnits`, `nFlowUp`, `nFlowDown`, `nFlowUpToUSBSource`, `nFlowDownToUSBSink` |
+| **Port mapper** | Per mode: the inputs and outputs AHI is offered, each output's own Mute and Volume, the shared output volume | `NepAudioOutput`, `nMapOutputs`, `nOutputBranch`, `nSharedVolume`, `nInputName`, `nOutputName` |
+| **Mode publisher / realiser** | Registers AHI modes; programs an opened mode onto the device and undoes it | `nAddAudioModes`, `subLibAllocAudio`, `nSelectAudioMode`, `nAltForFreq`, `subLibFreeAudio` |
+| **Data path** | Iso hooks, player soft interrupts, sample converters | `nOutReqHook`, `nInReqHook`, `nInDoneHook`, `nReleaseHook`, `subLibPlayerIntV4`/`V6`/`Dummy`, `nPlayerTick`, `nConverter` |
+| **Control path** | AHI control values to class requests; dB to linear factor and back | `subLibHardwareControl`, `subLibGetAttr`, `nSetVolume`, `nSetMute`, `nDbToFixed`, `nFixedToDb` |
+| **Config GUI** | MUI window and the class config chunk | `nOpenCfgWindow`, `nGUITask`, `nLoadClassConfig` |
+| **Name tables** | Terminal, unit, format and channel names for logs and AHI port names | `numtostr.c` |
 
 ---
 
-## 9. The live isochronous data path
+## 4. Runtime model
 
-This is the heart of the driver: moving PCM between AHI's mixer and the device's isochronous
-endpoint, one USB frame at a time, through Poseidon's RT-ISO callbacks.
+| Context | Runs | Waits on |
+|---|---|---|
+| Library caller (bind, release) | `usbForceInterfaceBinding`, `usbReleaseInterfaceBinding` | the binding task's ready signal; its exit |
+| **Binding task**, one per binding | `nAudioTask`: allocation and parsing, then the control loop | its EP0 port signal (pending controls), CTRL-C |
+| AHI caller (the program, via ahi.device) | the `subLib*` vectors | synchronous EP0 requests on the mode's own pipe, in open and close |
+| HCD completion context | `nOutReqHook`, `nInReqHook`, `nInDoneHook` | nothing - must not block |
+| **Player soft interrupt**, per open mode | `subLibPlayerIntV4`/`V6` (USB clock), `subLibPlayerIntDummy` (timer clock) | `Cause` from `nOutReqHook`, or a timer reply on a `PA_SOFTINT` port |
+| Library, on unplug | `nReleaseHook`, from `psdFreeDevice`, before the binding is released | - |
+| GUI task, at most one | `nGUITask` | MUI input |
 
-### 9.1 The RT-ISO contract
+- **Pipes.** The binding's EP0 pipe belongs to the binding task: range reads while parsing, every
+  control request afterwards. Each open mode has its own EP0 pipe, used from the AHI caller for the
+  alternate setting and the rate.
+- **Control updates** cross from AHI to the task as stored values plus a `UAF_*` bit in
+  `nch_UpdateFlags` and a signal; the task takes and clears the word together with the current mode
+  under `Forbid()`, then applies the bits to that mode. With no mode open they are dropped - the
+  values stay in the mode, and AHI sets them again at the next open.
+- **Playback buffers** are double: the device plays pass N while AHI mixes pass N+1. The soft
+  interrupt alone writes the fill and send indices; the OUT hook reads the send index when it
+  latches a buffer.
+- **`nch_DenyRequests`** gates the data path: set from bind until a mode is realised, and again on
+  unplug and release. While set, the OUT hook sends nothing and the player skips the mix.
+- **One open mode per binding**, as `nch_CurrentMode`, the per-binding hook structures and the
+  interface's alternate setting require. `subLibAllocAudio` claims `nch_CurrentMode` under
+  `Forbid()` before anything else and refuses any open while it is held; `subLibFreeAudio`, which
+  AHI calls even after a failed open, gives it back as its last step.
 
-The HCD owns the isochronous schedule. The class registers a `struct IOUsbHWRTIso` of `Hook *`
-callbacks (`psdAllocRTIsoHandler`); on each iso frame the RT-ISO engine calls a hook with a
-`struct IOUsbHWBufferReq` (`ubr_Buffer`/`ubr_Length`/`ubr_Frame`/`ubr_Flags`). The hooks are:
-`urti_OutReqHook` → `nOutReqHook` (playback), `urti_InReqHook` → `nInReqHook` and
-`urti_InDoneHook` → `nInDoneHook` (record), plus a `RTA_ReleaseHook` → `nReleaseHook`
-(device-removal). RT-ISO uses the **task path**, not QuickIO (core doc §5 / RT-ISO).
+---
 
-> **Transport note (unchanged for this class).** The `struct IOUsbHWRTIso`/`IOUsbHWBufferReq`
-> contract above is the class-facing API and is stable. On a **context HCD** (xhci.device) the
-> library lowers it onto the generalized clock-driven iso-hook ops
-> (`NSCMD_USB_REGISTER_HOOKS`/`START_STREAM`, ABI doc §10.3) that Phase 7 introduced — passing the
-> class's `IOUsbHWRTIso` block as the hook object, so `nOutReqHook` & co. run **byte-for-byte
-> unchanged, with no trampoline**. This superseded the Phase-5 interim RT-ISO re-key ops; usbaudio
-> needed no edit. On a legacy HCD the contract goes to the driver as before.
+## 5. Key flows
 
-### 9.2 Playback
+### 5.1 Binding and topology parsing
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    participant HCD as HCD RT-ISO engine
-    participant OUT as nOutReqHook, iso interrupt
-    participant PI as player softint, subLibPlayerIntV4 or V6
-    participant AHI as AHI mixer
-    participant CONV as nam_SamConvHook
-    participant BUF as nam_USBBuffer 0 and 1
+    participant CORE as neptune.library
+    participant DISP as usbaudio.usbclass dispatcher
+    participant T as binding task
 
-    HCD->>OUT: per iso frame, IOUsbHWBufferReq
-    note over OUT: decrement nam_PlayerTimer by nam_Interval
-    alt player tick due
-        OUT->>PI: Cause nam_PlayerInt, deferred soft-int
-        PI->>AHI: ahiac_PlayerFunc then ahiac_MixerFunc into nam_AHIBuffer
-        PI->>CONV: convert ahiac_BuffSamples into the write buffer
-        PI->>BUF: flip, nam_NextBufR = written, nam_NextBufW = other
+    CORE->>DISP: UCM_AttemptInterfaceBinding (Audio Control interface)
+    DISP->>DISP: nVerifyAudioStreamDevice - ADC 1.0, a streaming interface in the collection
+    DISP->>T: psdSpawnSubTask, then psdBorrowLocksWait
+    T->>T: open ahi.device, parse modes, EP0 pipe, parse unit graph, AHI_AddAudioMode
+    T-->>DISP: ready (success = nch_Task set)
+    DISP-->>CORE: binding
+```
+
+- **Modes** (`nExamineAudioDescriptors`): every alternate setting of every AudioStreaming interface
+  in the Audio Control header's collection that is Type I PCM, mono or stereo, with 8, 16 or 17 to
+  32 bits; others are logged and skipped. A mode records its interface's zero-bandwidth alternate
+  (the one without endpoints), the rate and pitch controls of its endpoint, and its rates: discrete
+  rates as listed, a continuous range as the common rates inside it, none above 64 kHz.
+  `bTerminalLink` ties it to the graph.
+- **Graph** (`nExamineAudioUnits`), in passes: a node per terminal or unit; edges from source IDs
+  (at most 8 per side); a USB streaming input terminal marks its mode playback, a USB streaming
+  output terminal marks it record, and becomes the mode's root unit; the flow passes name each node
+  and tag it with the USB streaming terminal it comes from (`nau_SourceUnit`) or goes to
+  (`nau_SinkUnit`); last, per Feature Unit, the Volume and Mute bits of master, left and right and
+  the volume range (`GET_MIN`/`GET_MAX` on the binding's pipe). A volume on the way to a USB stream
+  is an input gain, one on neither way a monitor, both stored on their chain's root unit; volumes
+  on a playback path are assigned per mode by the port mapper (§5.5). A Selector Unit attaches to
+  the recording stream it feeds.
+- **Pairing.** A record stream pairs with a playback mode of the same format and rate list, making
+  it full duplex (`nam_RecStream`, `nam_PartOf`); failing that with one of the same rate list only
+  (logged). A stream still unpaired is an AHI mode of its own (`nam_PartOf` NULL); unpaired streams
+  of one interface that differ only in the alternate setting (a camera microphone has one per rate)
+  fold into the first, which takes all their rates. `nAltForFreq` later finds the alternate for a
+  rate.
+
+### 5.2 AHI mode publication
+
+`nAddAudioModes` registers every playback mode and every record mode that belongs to none. The tag
+list lives in the mode (`nam_Tags`): the mode ID (`AHI_USB_MODE_BASE` + unit number << 12 + a
+running number), a name from product name, resolution and layout ("Rec" for record-only, "HiFi"
+above 16 bits), driver `usbaudio`, capability flags (volume if the mode has an output volume unit,
+stereo and panning for two channels, HiFi above 16 bits), and **`AHIDB_NepAudioMode`**, the raw
+`NepAudioMode` pointer.
+
+That pointer is the whole bridge: AHI hands the mode's tags back to `subLibAllocAudio` and
+`subLibGetAttr`, and the driver recovers its object with `GetTagData` (rule 1). `subLibGetAttr`
+answers from the mode and the graph: bits, rates and nearest-rate index, record and full duplex
+(both true whenever the mode has a record half), volume, gain and monitor ranges as linear factors,
+input and output names. Registration reserves no bandwidth (rule 3).
+
+### 5.3 Opening and closing a mode
+
+`subLibAllocAudio` runs in the AHI caller:
+
+1. Recover the mode; refuse if it is already open. Open the library and timer.device; the timer
+   replies to a `PA_SOFTINT` port that causes the player interrupt (§5.6).
+2. **Pick the rate** - the requested one if listed, else the nearest - before anything else
+   (rule 10). AHI is told the result.
+3. `nSelectAudioMode`, on the mode's own pipe: select the alternate for the rate, find the iso
+   endpoint, convert its interval to milliseconds (rule 10), note what one service interval
+   carries, set the rate and enable pitch control if the endpoint has those controls, allocate the
+   RT-ISO handler with the direction's hooks and the release hook. A rate the endpoint cannot carry
+   is logged.
+4. Size the buffers for the most frames one player pass may mix (`nMaxMixFrames`, from the slowest
+   player rate the program declared); pick the player interrupt (V4 or V6 by ahi.device version;
+   the dummy player and timer clock for a record-only mode) and the converter.
+5. Realise the record half, if any: two record blocks, a one-interval packet buffer, the record
+   converter, `AHISF_CANRECORD`.
+
+It returns `AHISF_MIXING` plus `KNOWSTEREO`/`KNOWHIFI` as they apply; control values start at unity
+without a request. `subLibStart` derives the player step and frames per millisecond and starts the
+USB stream (or causes the player on the timer clock); for `AHISF_RECORD` it resets the record
+message and starts the record stream. `subLibStop` reverses each; stopping a recording logs the
+frames received against what the rate should have brought, the one measurement of the record path.
+`subLibFreeAudio` stops the timer clock and the handlers, frees the buffers, switches both halves
+back to their zero-bandwidth alternates and frees pipes, timer and library.
+
+### 5.4 Streaming
+
+```mermaid
+sequenceDiagram
+    participant HCD as HCD iso engine
+    participant OUT as nOutReqHook
+    participant PI as player soft interrupt
+    participant AHI as AHI player and mixer
+
+    HCD->>OUT: request for the next service interval
+    alt player call due
+        OUT->>OUT: nPlayerTick - frames for the next pass
+        OUT->>PI: Cause
+        OUT->>OUT: latch the buffer the last pass filled
     end
-    note over OUT: if read buffer drained, latch nam_USBBuffer read index into ubr_Buffer
-    note over OUT: advance 16.16 nam_BufferCount by nam_SampleFrac,<br/>ubr_Length = whole samples times nam_FrameSize
-    OUT-->>HCD: ubr_Buffer and ubr_Length for this frame
+    OUT-->>HCD: buffer and bytes for this interval
+    PI->>AHI: PlayerFunc, MixerFunc into the mix buffer
+    PI->>PI: convert into the fill buffer, swap fill and send
 ```
 
-The split is deliberate: `nOutReqHook` runs in **iso-interrupt context** and only *schedules*
-mixing via `Cause()`; the heavy AHI mix runs in the lower-priority **player soft-int**
-(`subLibPlayerIntV4`/`V6`), which calls `ahiac_PlayerFunc` + `ahiac_MixerFunc` into the native
-`nam_AHIBuffer`, runs `nam_SamConvHook` to convert into the *write* USB buffer, then **flips** the
-ping-pong indices. The interrupt hook then feeds the *read* buffer to the wire.
+- **Pacing.** `nam_FramesPerMS` is the mix rate in frames per millisecond, 16.16. Each interval
+  advances an accumulator by that times the interval and sends its whole frames; the part frame
+  carries across intervals and buffer swaps (`nam_PlayCarry`), so the long-run rate is exactly the
+  nominal one. Between latches the hook returns the same buffer with a new length and the HCD
+  continues where it left off.
+- **Player cadence.** AHI's player frequency becomes a millisecond step with a carried fraction;
+  `nPlayerTick` gives the milliseconds to the next call and the frames to mix for them, whole and
+  part frames apart so a slow player at a high rate cannot overflow 16.16, capped at what the
+  buffers hold. The V6 player brackets the mix with AHI's pre- and post-timer hooks.
+- **Recording.** `nInReqHook` hands out the packet buffer, capped at one service interval
+  (`nam_IntervalBytes`). `nInDoneHook` converts into the current record block as 16-bit stereo and,
+  when the block is full, passes it to `ahiac_SamplerFunc` and moves to the other block. A block has
+  room for one interval more than its size, so the interval that fills it arrives whole; the block
+  handed over stays untouched until the next goes. Blocks are the size AHI's own drivers use:
+  handing over each interval as it came made recordings sound robotic.
+- **No player of its own for recording.** In a full-duplex mode AHI's player runs on the playback
+  clock; in a record-only mode on the timer, mixing into a buffer nobody hears.
 
-* **Double-buffering is playback-only** (`nam_USBBuffer[2]`); record reuses one buffer.
-* **Sample-rate matching** uses a **16.16 fractional accumulator**: `nam_SampleFrac` is
-  samples-per-iso-interval at the mix rate; each frame `nam_BufferCount += nam_SampleFrac` and the
-  whole part × `nam_FrameSize` is that frame's `ubr_Length`, with the fractional remainder carried
-  across frames *and* buffer flips. This reconciles the fixed USB frame cadence with an arbitrary
-  AHI mix rate without drift.
+### 5.5 Rate, format and controls
 
-### 9.3 Record
+- **Rate.** No resampling: AHI mixes at the listed rate the device runs at, paced at the nominal
+  rate; a feedback endpoint is not read (§7).
+- **Format.** One conversion hook per mode, chosen by `nConverter` by bytes per sample (1 to 4)
+  and channels (1 or 2). Playback converts AHI's big-endian 16-bit samples (32-bit in HiFi modes)
+  to little-endian subframes; recording converts subframes to 16-bit stereo - 8 bits become the
+  high byte, 24 and 32 bits keep their top 16, mono is duplicated.
+- **Controls.** The task applies the output volume to `nam_OutVolume` (the volume upstream of every
+  output), else to each output's own volume, muted ones included so switching needs no new level;
+  input gain and monitor to the units of the selected input; input selection as `SET_CUR` on the
+  Selector Unit (one input needs none); output selection by the Mute on each output's own branch,
+  all unmuted for "All outputs", and only when the outputs are switchable.
+- **Levels.** AHI works in linear factors, a Volume Control in 1/256 dB. `nFindLogVolume` reports a
+  unit's range as factors (`nDbToFixed`, 10^(dB/20)); `nSetVolume` converts back (`nFixedToDb`) and
+  clamps to the range, in integer arithmetic (a 2^(i/32) table, interpolated). A master Control is
+  cascaded after the channel Controls (UAC 1.0 3.5.5): a unit with one gets the level on the
+  master and its channels at 0 dB, a unit without gets it on each channel. `nSetMute` follows the
+  same cascade.
+- **Outputs** (`nMapOutputs`): the output terminals the playback stream reaches. An output's own
+  branch runs from its terminal up the stream to the first unit that also feeds another output;
+  `nOutputBranch` takes the first Mute and Volume on it. AHI is offered one output by name, or
+  "All outputs" followed by each output if every one has its own Mute (`nam_OutputSwitch`). If the
+  tagging reached no terminal, every terminal of the kind is named, without controls; a record-only
+  mode offers no outputs.
 
-Simpler and clock-driven by the callbacks (no soft-int): `nInReqHook` hands the HCD the fixed
-`nam_USBBuffer[0]`; after the frame arrives `nInDoneHook` converts the received bytes (a `nRec*`
-hook) into `nam_AHIBuffer` as **16-bit stereo** and delivers them to AHI via `ahiac_SamplerFunc`
-with a persistent `AHIRecordMessage` (`AHIST_S16S`). The record node is the `nam_Sibling` of a
-playback node.
-
-### 9.4 Sample conversion table
-
-One `nam_SamConvHook` whose entry is chosen by `nam_NumChannels | (nam_SampleSize << 8)`:
-
-* **Playback** `nConv{8,16,24,32}Bit{Mono,Stereo}` — AHI native (16/32-bit) → little-endian USB
-  wire format.
-* **Record** `nRec{8,16,24,32}Bit{Mono,Stereo}` — USB wire → AHI, always widened to 16-bit
-  stereo (`AHIST_S16S`).
-
-### 9.5 Player clock and the fallback timer
-
-Normally the **USB SOF is the clock** (the iso `nOutReqHook` drives the player soft-int). If the
-device is **unplugged mid-stream**, `nReleaseHook` stops the RT-ISO stream — the USB clock is gone
-— but AHI must keep being serviced until the application stops. So it swaps the player int's code
-to `subLibPlayerIntDummy`, sets `nam_FallbackTimer`, and arms a `timer.device` loop whose reply
-port is a `PA_SOFTINT` port targeting the player int. Each timer reply re-triggers the soft-int,
-which mixes and **discards** the output — a self-sustaining timer→soft-int→timer loop that drains
-AHI to silence rather than hanging.
-
----
-
-## 10. The control path — volume and selectors
-
-Volume/gain/monitor/input/output changes do **not** travel the audio data path. `subLibHardwareControl`
-(called by AHI in its own context) stores the new value in the `NepAudioMode`, sets a `UAF_*` bit
-in `nch_UpdateFlags`, and `Signal`s the binding's subtask. `nAudioTask`'s service loop (`:586`)
-wakes, and for the current mode issues the corresponding **USB Audio class `SET_CUR` request on
-the EP0 pipe**:
-
-* `UAF_MASTER_VOLUME` → scale into the `nau_VolumeUnit`'s dB range, `SET_CUR(VOLUME)` per channel
-  in `nau_VolCtrlMask`.
-* `UAF_INPUT_GAIN` / `UAF_MONITOR_VOLUME` → same on the input/monitor unit located via
-  `nGetInputUnit`.
-* `UAF_SELECT_INPUT` / `UAF_SELECT_OUTPUT` → `SET_CUR` on the selector unit.
-
-This keeps all blocking USB control traffic in the subtask, out of AHI's (and the iso interrupt's)
-context.
-
----
-
-## 11. Config GUI and persistence
-
-`UCM_OpenCfgWindow` → `nOpenCfgWindow` (`:2133`) spawns the MUI GUI subtask `nGUITask` (`:2158`),
-guarded against a second instance by `nh_GUITask`. The window currently exposes **no real
-settings** (a "None" placeholder) — the machinery exists for future options.
-
-Two notable mechanisms:
-
-* **Per-instance MUI base.** Because the class is ROM-residentable it can't use a writable global
-  MUI base. `nGUITask` rebinds `MUIMasterBase` as a task-local macro that fishes the base out of
-  `ThisTask->tc_UserData->nh_MUIBase` (via `mui_base.h`, bound by
-  `MUI_BASE_USERDATA`/`MUI_BASE_FIELD` in `usbaudio.h`). It also force-includes `mui_compat.h`
-  to replace the SDK's `__inline MUI_NewObject`, which passes `&tags` and is broken at any
-  optimization level.
-* **Persistence** uses Poseidon's IFF config store: `nLoadClassConfig` reads the `ClsGlobalCfg`
-  chunk via `psdGetClsCfg`/`psdGetCfgChunk` (length-clamped for forward/back compat); the GUI
-  writes it back with `psdAddCfgEntry` + `psdSaveCfgToDisk`.
-
----
-
-## 12. End-to-end: attach, play, detach
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant PS as poseidon core
-    participant CLS as usbaudio.class
-    participant AHIDB as AHI mode DB
-    participant APP as audio app
-    participant DEV as USB device
-
-    Note over PS,DEV: ATTACH
-    PS->>CLS: UCM_AttemptInterfaceBinding
-    CLS->>CLS: bind, spawn nAudioTask, parse descriptors and units
-    CLS->>AHIDB: AHI_AddAudioMode for each playback mode
-    Note over PS,DEV: PLAY
-    APP->>CLS: AHI_AllocAudio then start, via subLib*
-    CLS->>DEV: select bandwidth alt-IF, set sample rate, start RT-ISO
-    DEV-->>CLS: iso frames drive nOutReqHook and the player soft-int
-    Note over PS,DEV: DETACH while playing
-    PS->>CLS: device removed, RT-ISO release hook
-    CLS->>CLS: nReleaseHook stops RT-ISO, switch to fallback timer clock
-    CLS->>APP: AHI keeps draining to silence until app stops
-    APP->>CLS: AHI_FreeAudio, subLibFreeAudio
-    PS->>CLS: UCM_ReleaseInterfaceBinding, nFreeAudio, AHI_RemoveAudioMode
-```
-
----
-
-## 13. State machines
-
-Two small state machines are worth drawing. (The class reuses Poseidon's binding/subtask patterns;
-those FSMs are in the core doc §13–14.)
-
-**Per-mode lifecycle** — registered (advertised) → allocated (USB programmed) → streaming:
+### 5.6 Unplug while streaming
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Registered: nAddAudioModes, AHI_AddAudioMode
-    Registered --> Allocated: subLibAllocAudio, nSelectAudioMode, RT-ISO allocated
-    Allocated --> Streaming: subLibStart
-    Streaming --> Allocated: subLibStop
-    Allocated --> Registered: subLibFreeAudio, revert to zero bandwidth
-    Registered --> [*]: nFreeAudio, AHI_RemoveAudioMode
+    state "USB clock, stopped" as UI
+    state "USB clock, streaming" as US
+    state "timer clock, stopped" as TI
+    state "timer clock, running" as TR
+    [*] --> UI: subLibAllocAudio, playback mode
+    [*] --> TI: subLibAllocAudio, record-only mode
+    UI --> US: subLibStart
+    US --> UI: subLibStop
+    US --> TR: nReleaseHook
+    UI --> TI: nReleaseHook
+    TI --> TR: subLibStart
+    TR --> TI: subLibStop
+    UI --> [*]: subLibFreeAudio
+    TI --> [*]: subLibFreeAudio
 ```
 
-**Streaming clock source** — normal (USB-driven) vs fallback (timer-driven after removal):
+On unplug the library calls each RT-ISO handler's release hook before releasing the binding (core
+doc §5.4). For a playback handler `nReleaseHook` stops the stream, swaps the player interrupt to
+`subLibPlayerIntDummy`, moves the mode to the timer clock and causes the player if AHI is playing;
+for a record handler it only stops the stream. On the timer clock the dummy player takes the timer
+reply, works out the next pass with `nPlayerTick`, sends the next timer request at once (so the mix
+does not stretch the interval), then calls AHI's player and mixer. The program plays into silence
+until it stops.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Stopped
-    Stopped --> Streaming: subLibStart, psdStartRTIso
-    Streaming --> Stopped: subLibStop, psdStopRTIso
-    Streaming --> Fallback: nReleaseHook, device removed mid-stream
-    note right of Streaming
-      USB SOF drives nOutReqHook,
-      which Causes the player soft-int
-    end note
-    note right of Fallback
-      player int swapped to subLibPlayerIntDummy,
-      timer.device reply re-triggers the soft-int,
-      AHI drains to silence
-    end note
-    Fallback --> [*]: subLibFreeAudio
-    Stopped --> [*]: subLibFreeAudio
-```
+### 5.7 Release, suspend and settings
 
-The **double-buffer ping-pong** (`nam_NextBufW`/`nam_NextBufR`, flipped in the player soft-int and
-consumed in `nOutReqHook`) is a third, implicit state carried by those two indices plus the signed
-`nam_USBCount` drain counter.
+- **Release.** `usbReleaseInterfaceBinding` (for example from the hub task in `psdFreeDevice`) sets
+  `nch_DenyRequests`, sends CTRL-C to the binding task and waits for it to exit. The task first
+  waits, polling, until AHI has closed the open mode (rule 8); then `nFreeAudio` removes the AHI
+  modes, frees the unit graph and pipe, and closes ahi.device. The release then unlinks the binding
+  from `nh_Units` and frees it with its modes (`nFreeBinding`).
+- **A binding lives from bind to release.** Every bind allocates and parses afresh; a bind whose
+  task fails is freed at once. A unit number is the lowest one not in `nh_Units`, so a replugged
+  device gets its old number and AHI mode IDs back. The one exception: if AHI opened a mode in the
+  instant between the task's last check and `nFreeAudio` taking the modes out of AHI, the release
+  leaves the binding listed, and `libExpunge` - which runs only once AHI has closed the
+  sub-driver - frees it.
+- **Suspend.** `UCM_AttemptSuspendDevice` is refused while a mode is open. The idle sweep does not
+  ask while a stream runs anyway: `psdStartRTIso` holds the device busy (core doc §5.7, §5.10).
+  `UCM_AttemptResumeDevice` only signals the binding task.
+- **Settings.** The class config chunk (`ClsGlobalCfg`, `UAUD`) carries no fields yet. It is loaded
+  at library open, at bind and on `UCM_ConfigChangedEvent`; the window shows no settings, Save
+  stores the chunk and writes the config to disk, Use only stores it. There is no binding window.
+  Mixer levels are AHI's; the class persists none.
 
 ---
 
-## 14. Notable quirks and refactoring hazards
+## 6. Design rules
 
-* **Dual library in one binary.** The AHI sub-driver is `MakeLibrary`'d and `AddLibrary`'d as
-  `usbaudio.audio` in the class's `libInit`; AHI reaches it by name. Both bases share one address
-  space — the `AHIDB_NepAudioMode` pointer bridge depends on that. Don't split them.
-* **`AHIDB_NepAudioMode` is a raw pointer in the AHI mode DB.** It is only valid while the class is
-  resident and the `NepAudioMode` lives; a stale AHI mode entry pointing at a freed mode would
-  crash. Mode removal (`AHI_RemoveAudioMode`) must stay paired with `NepAudioMode` lifetime.
-* **Bindings are cached across re-plug**, freed only in `libExpunge` — the parsed mode/unit data
-  survives release. A refactor that frees `nch` in `nFreeAudio` breaks re-plug reuse.
-* **Registration vs realization split.** `nAddAudioModes` (attach) reserves no bandwidth;
-  `nSelectAudioMode` (AHI open) switches to the bandwidth alt-interface and allocates RT-ISO;
-  `subLibFreeAudio` must revert to `nam_ZeroBWIF` or the device keeps reserving iso bandwidth.
-* **Channel/mixing ops are stubs** (`AHISF_MIXING`): AHI mixes; the driver only converts and ships.
-  Don't implement `subLibSetVol`/`SetSound` etc. — volume goes through `subLibHardwareControl` →
-  `nch_UpdateFlags` → subtask `SET_CUR`.
-* **Interrupt/soft-int split** in playback: `nOutReqHook` (iso interrupt) must stay lightweight and
-  only `Cause()` the player; the actual mix runs in the soft-int.
-* **Fallback timer clock** keeps AHI serviced after device removal — `nReleaseHook` swaps the player
-  int to `subLibPlayerIntDummy` and drives it from `timer.device`. Removing this re-introduces a
-  hang on unplug-during-playback.
-* **USB Audio 1.0 only.** `bcdADC` must be `0x0100`; 2.0 is declined. Adding 2.0 is a real project,
-  not a tweak (different descriptor layout, clock model, and feature-unit control encodings).
-* **24-bit has no AHI sample type** — such formats parse but yield no AHI representation on the mix
-  side (conversion still handles 24-bit on the wire).
-* **Frequencies clamped to ≤64 kHz** because AHI stores frequency in 16 bits.
+Each rule exists because breaking it caused, or would cause, a real failure.
+
+1. **Both libraries share one binary and one address space.** `libInit` `AddLibrary`s the
+   sub-driver as `usbaudio.audio`, so AHI's open of driver `usbaudio` finds it in memory (no
+   `.audio` file ships), and the mode database carries raw `NepAudioMode` pointers that only the
+   same binary can follow. The class holds an open count on the sub-driver and expunges only when
+   AHI has it open nowhere.
+2. **A mode's AHI entry goes before the mode.** `nFreeAudio` removes the AHI modes first, and mode
+   objects are not freed while the class runs. An entry outliving its object would hand
+   `subLibGetAttr` or `subLibAllocAudio` a dangling pointer.
+3. **Registration reserves nothing; closing returns to zero bandwidth.** Only an open mode holds a
+   bandwidth-bearing alternate. Without the reset in `subLibFreeAudio` an idle device keeps
+   isochronous bandwidth other devices then cannot get.
+4. **Hooks neither block nor mix.** The OUT hook computes a length and causes the soft interrupt;
+   the IN hooks hand out a buffer, convert, and pass on a full block. AHI's mixer in the HCD's
+   completion context would stall the controller for every device on it.
+5. **Control requests go through the binding task.** `subLibHardwareControl` only records and
+   signals; a request there would block AHI's caller and race the task on the binding's pipe.
+6. **There is always a clock.** AHI's player must be called until the program stops: the timer
+   replaces USB on unplug and clocks a record-only mode from the start. Without it a program waits
+   for ever after an unplug, or on a mode with nothing to play to.
+7. **`nAbortTimer` alone stops the timer, and its request is collected once.** `AbortIO` only for a
+   request that was sent (its command is set when the player first sends it). timer.device aborts
+   synchronously, so the request is back in the port on return: `subLibStop` leaves it there,
+   `subLibStart` lets the player take it, `subLibFreeAudio` takes it with `WaitIO`. Aborting a
+   never-sent request, or removing a reply twice, corrupts the port.
+8. **Release waits for AHI.** Nothing is freed while a mode is open: the hooks, soft interrupt and
+   pipes would go from under a live audio control. The cost is that the releasing task blocks until
+   the program closes the mode.
+9. **No suspend while a mode is open.** Parking the device mid-stream would leave its alternate
+   setting and handler allocated against a link that is down.
+10. **Device facts are normalised before use.** The rate is chosen before the alternate setting:
+    for a record-only mode it decides the alternate, and the rate request must carry the rate AHI
+    got. High-speed and SuperSpeed intervals come in microframes and are converted to milliseconds;
+    taken raw they were eight times too long. An endpoint served more often than once a
+    millisecond counts as a 1 ms one: it records, but would play at the wrong pace.
+11. **Levels are in dB, along the master cascade.** A linear spread over the dB range lost most of
+    the level in the slider's first steps; setting both the master and the channel Controls applied
+    the level twice.
+12. **Outputs switch by the Mute on their own branch, never by a Selector.** A UAC 1.0 Selector Unit
+    chooses between sources and sits on the recording path; a stream that fans out to speaker and
+    headphones plays on both. Switching through a selector acted on nothing; muting a shared unit
+    would silence every output.
+13. **Indices from AHI are checked against what was offered.** `nInputName` and `nOutputName` give
+    the count; beyond it a name is NULL and a selection is refused. Unchecked indices read past the
+    name arrays and selected inputs that did not exist.
+14. **The unit graph is acyclic.** Descriptors can wire a loop, so `nFindAndConnectAudioUnit`
+    refuses an edge that would close one (a unit fed by itself, or by a unit it already feeds) and
+    logs it; edges are capped at 8 per side. Every walk over the graph - the `nFlow*` passes,
+    `nIsUpstream`, `nOutputBranch` - therefore ends; the last two also stop at `UNIT_DEPTH_MAX`.
+15. **ROM-able: no writable globals.** The GUI task takes its MUI base from `tc_UserData`
+    (`mui_base.h`), and `mui_compat.h` replaces the SDK's inline `MUI_NewObject`, broken at every
+    optimisation level.
 
 ---
 
-## 15. Appendix — maps and indexes
+## 7. Interfaces
 
-### 15.1 Function index (by area)
+**Implemented (`usbclass` methods):** interface binding (attempt, force, release),
+`UCM_OpenCfgWindow`, `UCM_ConfigChangedEvent`, `UCM_AttemptSuspendDevice`/`ResumeDevice`;
+attributes `UCCA_Priority` 0, a class config window, no binding window, supports suspend.
 
-* **Library / dual-lib:** `libInit` / `libOpen` / `libExpunge`, `SubLibFuncTable[]`,
-  `subLibInit` / `subLibOpen` / `subLibClose` / `subLibExpunge` / `subLibReserved`.
-* **Binding (usbclass ABI):** `usbDoMethodA`, `usbGetAttrsA`, `usbSetAttrsA`,
-  `nVerifyAudioStreamDevice`, `usbAttemptInterfaceBinding`, `usbForceInterfaceBinding`,
-  `usbReleaseInterfaceBinding`.
-* **Per-binding subtask:** `nAudioTask`, `nAllocAudio`, `nFreeAudio`.
-* **Topology parsing:** `nExamineAudioDescriptors`, `nExamineAudioUnits`, `nFindAudioUnit`,
-  `nFindAndConnectAudioUnit`, `nFlowUp` / `nFlowDown`, `nFlowUpToUSBSource` /
-  `nFlowDownToUSBSink`, `nGetInputUnit`, `nFindLogVolume`.
-* **AHI mode registration / realization:** `nAddAudioModes`, `nSelectAudioMode`.
-* **AHI sub-driver ABI:** `subLibAllocAudio` / `subLibFreeAudio`, `subLibEnable` /
-  `subLibDisable`, `subLibStart` / `subLibUpdate` / `subLibStop`, `subLibGetAttr`,
-  `subLibHardwareControl`, and the `subLibSet*` / `subLib*Sound` stubs.
-* **Data path:** `nOutReqHook`, `nInReqHook`, `nInDoneHook`, `nReleaseHook`,
-  `subLibPlayerIntV4` / `V6` / `Dummy`, `nConv*` (playback) / `nRec*` (record) conversion hooks.
-* **GUI / config:** `nOpenCfgWindow`, `nGUITask`, `nGUITaskCleanup`, `nLoadClassConfig`.
+**Implemented (AHI sub-driver `usbaudio.audio`, version 4):** `AllocAudio`/`FreeAudio`,
+`Start`/`Stop`/`Update`, `GetAttr`, `HardwareControl`. `Disable`/`Enable` are no-ops (no
+driver-owned interrupt to bracket); the per-channel vectors (`SetVol`, `SetFreq`, `SetSound`,
+`SetEffect`, `LoadSound`, `UnloadSound`) return `AHIS_UNKNOWN`, as AHI mixes.
 
-### 15.2 Key structures (in `usbaudio.h`)
+**Used:** from the library - descriptor, interface and endpoint lookup, device and endpoint
+attributes (speed, interval, packet size, transactions per microframe, SuperSpeed bytes per
+interval), pipes and alternate settings, RT-ISO handlers, the class config store, subtask spawning
+and lock borrowing; from ahi.device - `AHI_AddAudioMode`/`AHI_RemoveAudioMode`, and the audio
+control's player, mixer and sampler hooks (pre- and post-timer hooks from V6); timer.device
+`UNIT_MICROHZ` for the timer clock.
 
-| Struct | Role |
-|---|---|
-| `NepAudioBase` | `usbaudio.class` library base; `nh_SubLibBase`, `nh_Units`, GUI/MUI state |
-| `NepAudioSubLibBase` | the `usbaudio.audio` AHI sub-driver base; `nas_ClsBase` |
-| `NepClassAudio` | one binding = one AHI unit; subtask, EP0 pipe, AHI handle, mode/unit lists, `nch_UpdateFlags` |
-| `NepAudioMode` | one AHI mode; USB realization, format, frequency list, double-buffers, player clock, `nam_Sibling` |
-| `NepAudioUnit` | one USB-Audio topology node; graph edges, control discovery (volume/gain/monitor) |
+**Standards:** USB Audio Class 1.0 (Audio Devices 1.0, Audio Data Formats 1.0 Type I PCM) - Feature
+Unit Volume (`GET_MIN`, `GET_MAX`, `SET_CUR`) and Mute, Selector and endpoint sampling-frequency and
+pitch `SET_CUR`; the AHI sub-driver interface (`ahi_sub.doc`).
 
-### 15.3 File map
-
-| File | Contents |
-|---|---|
-| `classes/audio/usbaudio.class.c` | all class + AHI sub-driver + data-path code |
-| `classes/audio/usbaudio.h` | private structs (`NepAudioBase`/`ClassAudio`/`Mode`/`Unit`/`SubLibBase`), constants |
-| `classes/audio/usbaudio.class.h` | prototypes (the `subLib*` AHI vectors, hooks) |
-| `classes/audio/numtostr.c` | string tables (terminal/spatial-location names) |
-| `classes/class_main.c` | the shared `*.class` skeleton (romtag + LVO table) |
-| `include/devices/usb_audio.h` | USB Audio Class 1.0 descriptor / request constants |
-| `include/devices/usbhardware.h` | RT-ISO transport (`IOUsbHWRTIso`, `IOUsbHWBufferReq`) |
-| `<devices/ahi.h>` / `<libraries/ahi_sub.h>` | AHI device + sub-driver ABI (toolchain SDK) |
-
-### 15.4 Relationship to `poseidon.library`
-
-The class consumes these core APIs (see the core doc): `usbGetAttrs`/`psdGetAttrs`,
-`psdFindInterface`/`psdFindEndpoint`/`psdFindDescriptor` (topology), `psdAllocPipe`/`psdPipeSetup`/
-`psdDoPipe` (EP0 class requests), `psdSetAltInterface` (bandwidth alt-interface), and
-`psdAllocRTIsoHandler`/`psdFreeRTIsoHandler`/`psdStartRTIso`/`psdStopRTIso` (isochronous streaming,
-which the core forwards to the HCD as `UHCMD_ADDISOHANDLER`/`STARTRTISO`/`STOPRTISO`). It is bound
-and torn down through the `UCM_*` interface-binding protocol of core doc §7.
-</content>
+**Not covered:** UAC 2.0; formats other than PCM; more than two channels per alternate setting;
+rates above 64 kHz (the class treats AHI rates as 16-bit); the synchronisation endpoint, so an
+asynchronous device's clock drift is not followed. Recording reaches AHI as 16-bit stereo.

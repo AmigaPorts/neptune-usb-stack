@@ -4,6 +4,7 @@
 **	$VER: usb.h 3.2 (25.11.2025)
 **
 **	usb definitions include file
+**	USB standard descriptors and requests, as used by Neptune.
 **
 **	(C) Copyright 2007-2025 The AROS Dev Team.
 **	(C) Copyright 2002-2007 Chris Hodges
@@ -118,13 +119,13 @@ struct UsbSetupData
     UWORD wLength;             /* length of data to transfer, little endian! */
 };
 
-/* SET_SEL data stage — 6 bytes (USB 3.2 §9.4.12); U2 fields little-endian */
+/* SET_SEL data stage - 6 bytes (USB 3.2 section 9.4.12); U2 fields little-endian */
 struct UsbSetSelData
 {
-    UBYTE uss_U1Sel;           /* U1 System Exit Latency (µs) */
-    UBYTE uss_U1Pel;           /* U1 Path Exit Latency (µs) */
-    UWORD uss_U2Sel;           /* U2 System Exit Latency (µs), little endian! */
-    UWORD uss_U2Pel;           /* U2 Path Exit Latency (µs), little endian! */
+    UBYTE uss_U1Sel;           /* U1 System Exit Latency (us) */
+    UBYTE uss_U1Pel;           /* U1 Path Exit Latency (us) */
+    UWORD uss_U2Sel;           /* U2 System Exit Latency (us), little endian! */
+    UWORD uss_U2Pel;           /* U2 Path Exit Latency (us), little endian! */
 };
 
 /* Usb Standard Device Descriptor */

@@ -1,8 +1,9 @@
 /*
  *----------------------------------------------------------------------------
- *                         cdceth class for poseidon
+ *                         cdceth class for Neptune
  *----------------------------------------------------------------------------
- *                   Copyright (C) 2025, The AROS Development Team.
+ * Based on the Poseidon cdceth class.
+ * Copyright (C) 2025, The AROS Development Team.
  */
 
 #include "debug.h"
@@ -23,7 +24,7 @@ static BOOL cdceth_set_packet_filter(struct NepClassEth *ncp, UWORD filter);
 static void cdceth_complete_write(struct NepClassEth *ncp, LONG ioerr, ULONG actual);
 
 /* /// "Lib Stuff" */
-static const STRPTR libname = CLASS_NAME;
+const STRPTR libname = CLASS_NAME;
 
 static
 const APTR DevFuncTable[] =
@@ -41,6 +42,11 @@ int libInit(struct NepEthBase * nh)
 {
     struct NepClassEth *ncp;
     struct NepEthBase *ret = NULL;
+
+    if(nDevNameTaken(DEVNAME))
+    {
+        return FALSE;
+    }
 
     KPRINTF(10, ("libInit nh: 0x%08lx SysBase: 0x%08lx\n", (void *) nh, (void *) EXEC_BASE_NAME));
 
@@ -114,7 +120,7 @@ int libExpunge(struct NepEthBase * nh)
         nh->nh_DevBase->np_Library.lib_OpenCnt--;
         RemDevice((struct Device *) nh->nh_DevBase);
 
-        KPRINTF(5, ("libExpunge: Unloading done! cdceth.class expunged!\n\n"));
+        KPRINTF(5, ("libExpunge: Unloading done! cdceth.usbclass expunged!\n\n"));
     } else {
         KPRINTF(5, ("libExpunge: Could not expunge, LIBF_DELEXP set!\n"));
         return(FALSE);
@@ -144,7 +150,7 @@ struct NepClassEth * usbAttemptDeviceBinding(struct NepEthBase *nh, struct PsdDe
 
     KPRINTF(1, ("nepEthAttemptDeviceBinding(0x%08lx)\n", (void *) pd));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_DEVICE, pd,
                     DA_VendorID, &vendid,
@@ -228,7 +234,7 @@ struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevi
 
     KPRINTF(1, ("nepEthForceDeviceBinding(%08lx)\n", pd));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_DEVICE, pd,
                     DA_ProductID, &prodid,
@@ -254,7 +260,7 @@ struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevi
         if(!unitfound)
         {
             /* as units are freed in the expunge-vector, the memory is
-               outside the scope of the poseidon library */
+               outside the scope of neptune.library */
             if(!(ncp = AllocVec(sizeof(struct NepClassEth), MEMF_PUBLIC|MEMF_CLEAR)))
             {
                 Permit();
@@ -307,7 +313,7 @@ struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevi
         ncp->ncp_UnitNo = unitno;
         Permit();
 
-        psdSafeRawDoFmt(buf, 64, "cdceth.class<%08lx>", ncp);
+        psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx>", ncp);
         ncp->ncp_ReadySignal = SIGB_SINGLE;
         ncp->ncp_ReadySigTask = FindTask(NULL);
         SetSignal(0, SIGF_SINGLE);
@@ -320,7 +326,7 @@ struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevi
                 ncp->ncp_ReadySigTask = NULL;
                 //FreeSignal(ncp->ncp_ReadySignal);
                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               PSD_BOUND_TXT("Ethereal moss '%s' on %s unit %ld!"),
+                               NEP_BOUND_TXT,
                                devname, nh->nh_DevBase->np_Library.lib_Node.ln_Name,
                                ncp->ncp_UnitNo);
 
@@ -349,7 +355,7 @@ void usbReleaseDeviceBinding(struct NepEthBase *nh, struct NepClassEth *ncp)
     STRPTR devname;
     KPRINTF(1, ("nepEthReleaseDeviceBinding(%08lx)\n", ncp));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         ncp->ncp_ReadySignal = SIGB_SINGLE;
@@ -366,7 +372,7 @@ void usbReleaseDeviceBinding(struct NepEthBase *nh, struct NepClassEth *ncp)
         //FreeSignal(ncp->ncp_ReadySignal);
         psdGetAttrs(PGA_DEVICE, ncp->ncp_Device, DA_ProductName, &devname, TAG_END);
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("Not much moss of '%s' left."),
+                       NEP_RELEASED_TXT,
                        devname);
         /*psdFreeVec(ncp);*/
         CloseLibrary(ps);
@@ -493,7 +499,7 @@ BOOL nLoadClassConfig(struct NepEthBase *nh)
     {
         return(FALSE);
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -541,7 +547,7 @@ BOOL nLoadBindingConfig(struct NepClassEth *ncp)
     *ncp->ncp_CDC = *nh->nh_DummyNCP.ncp_CDC;
     ncp->ncp_UsingDefaultCfg = TRUE;
 
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -570,7 +576,7 @@ LONG nOpenBindingCfgWindow(struct NepEthBase *nh, struct NepClassEth *ncp)
 {
     struct Library *ps;
     KPRINTF(10, ("Opening GUI...\n"));
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -698,7 +704,7 @@ void nEthTask()
                                 if(errcount > 20)
                                 {
                                     psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
-                                                   PSD_GIVEUP_TXT);
+                                                   NEP_GIVEUP_TXT);
                                     Signal(ncp->ncp_Task, SIGBREAKF_CTRL_C);
                                 }
                             }
@@ -806,6 +812,53 @@ void nEthTask()
 }
 /* \\\ */
 
+/* /// "cdceth_start_function()" */
+/* Switches the device to the chosen configuration, configures the
+   encapsulation, allocates the transfer buffers and selects the data
+   interface's operating alternate. Needs ncp_EP0Pipe. */
+static BOOL cdceth_start_function(struct NepClassEth *ncp, struct PsdConfig *cur_cfg)
+{
+    if(ncp->ncp_Config != cur_cfg)
+    {
+        IPTR cfgnum = 0;
+
+        psdGetAttrs(PGA_CONFIG, ncp->ncp_Config,
+                    CA_ConfigNum, &cfgnum,
+                    TAG_END);
+        KPRINTF(5, ("Switching device to configuration %ld\n", (LONG) cfgnum));
+        if(!psdSetDeviceConfig(ncp->ncp_EP0Pipe, cfgnum))
+        {
+            psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
+                           "Could not switch to configuration %ld!", (LONG) cfgnum);
+            return(FALSE);
+        }
+    }
+
+    if(!cdceth_encap_configure(ncp))
+    {
+        return(FALSE);
+    }
+
+    ULONG bufsize = max(ncp->ncp_ReadBufSize, ncp->ncp_WriteBufSize);
+    if(!(ncp->ncp_ReadBuffer[0] = AllocVec(bufsize * 4, MEMF_PUBLIC|MEMF_CLEAR)))
+    {
+        KPRINTF(1, ("Out of memory for read buffer\n"));
+        return(FALSE);
+    }
+    ncp->ncp_ReadBuffer[1] = ncp->ncp_ReadBuffer[0] + bufsize;
+    ncp->ncp_WriteBuffer[0] = ncp->ncp_ReadBuffer[1] + bufsize;
+    ncp->ncp_WriteBuffer[1] = ncp->ncp_WriteBuffer[0] + bufsize;
+
+    if(!psdSetAltInterface(ncp->ncp_EP0Pipe, ncp->ncp_Interface))
+    {
+        psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
+                       "Could not select data interface alternate setting!");
+        return(FALSE);
+    }
+    return(TRUE);
+}
+/* \\\ */
+
 /* /// "nAllocEth()" */
 struct NepClassEth * nAllocEth(void)
 {
@@ -814,7 +867,7 @@ struct NepClassEth * nAllocEth(void)
 
     thistask = FindTask(NULL);
     ncp = thistask->tc_UserData;
-    if((ncp->ncp_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)) == NULL)
+    if((ncp->ncp_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)) == NULL)
     {
         Alert(AG_OpenLib);
         return NULL;
@@ -826,7 +879,7 @@ struct NepClassEth * nAllocEth(void)
     {
         struct PsdInterface *best_if = NULL;
         struct PsdInterface *ctrl_if = NULL;
-        struct PsdConfig *best_cfg = NULL;
+        struct PsdConfig *pc;
         struct PsdConfig *cur_cfg = NULL;
         struct List *cfgs = NULL;
         IPTR ifcls = 0, ifsub = 0, ifproto = 0;
@@ -841,9 +894,9 @@ struct NepClassEth * nAllocEth(void)
                     DA_Config, &cur_cfg,
                     TAG_END);
 
-        for(best_cfg = (struct PsdConfig *) (cfgs ? cfgs->lh_Head : NULL);
-            best_cfg && best_cfg->pc_Node.ln_Succ;
-            best_cfg = (struct PsdConfig *) best_cfg->pc_Node.ln_Succ)
+        for(pc = (struct PsdConfig *) (cfgs ? cfgs->lh_Head : NULL);
+            pc && pc->pc_Node.ln_Succ;
+            pc = (struct PsdConfig *) pc->pc_Node.ln_Succ)
         {
             struct List *ifs = NULL;
             struct PsdInterface *pif;
@@ -852,7 +905,7 @@ struct NepClassEth * nAllocEth(void)
             dataifnum = -1;
             have_dataifnum = FALSE;
 
-            psdGetAttrs(PGA_CONFIG, best_cfg,
+            psdGetAttrs(PGA_CONFIG, pc,
                         CA_InterfaceList, &ifs,
                         TAG_END);
 
@@ -953,7 +1006,7 @@ struct NepClassEth * nAllocEth(void)
                     if(in && out)
                     {
                         best_if = pif;
-                        ncp->ncp_Config = best_cfg;
+                        ncp->ncp_Config = pc;
                         ncp->ncp_EPIn = in;
                         ncp->ncp_EPOut = out;
                         ncp->ncp_Interface = pif;
@@ -993,7 +1046,7 @@ struct NepClassEth * nAllocEth(void)
                     if(in && out)
                     {
                         best_if = altpif;
-                        ncp->ncp_Config = best_cfg;
+                        ncp->ncp_Config = pc;
                         ncp->ncp_EPIn = in;
                         ncp->ncp_EPOut = out;
                         ncp->ncp_Interface = altpif;
@@ -1011,50 +1064,23 @@ struct NepClassEth * nAllocEth(void)
                 break;
         }
 
-        if(best_if)
-        {
-            KPRINTF(5, ("Selected CDC interface 0x%08lx in config 0x%08lx (alt %ld) class/sub/proto %ld/%ld/%ld\n",
-                        (void *) best_if, (void *) best_cfg, altifnum, ifcls, ifsub, ifproto));
-            ncp->ncp_ControlInterface = ctrl_if;
-            if(best_cfg && (cur_cfg != best_cfg))
-            {
-                KPRINTF(5, ("Switching device to configuration 0x%08lx\n", (void *) best_cfg));
-                psdSetAttrs(PGA_DEVICE, ncp->ncp_Device,
-                            DA_Config, best_cfg,
-                            TAG_END);
-            }
-
-            psdSetAttrs(PGA_INTERFACE, best_if,
-                        IFA_AlternateNum, altifnum,
-                        TAG_END);
-        }
-
-        if(!(ncp->ncp_Interface && ncp->ncp_EPIn && ncp->ncp_EPOut))
+        if(!best_if)
         {
             psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname, "No CDC Ethernet data interface with bulk endpoints!");
             break;
         }
+        KPRINTF(5, ("Selected CDC interface 0x%08lx in config 0x%08lx (alt %ld) class/sub/proto %ld/%ld/%ld\n",
+                    (void *) best_if, (void *) ncp->ncp_Config, altifnum, ifcls, ifsub, ifproto));
+        ncp->ncp_ControlInterface = ctrl_if;
 
         psdGetAttrs(PGA_ENDPOINT, ncp->ncp_EPOut,
                     EA_MaxPktSize, &ncp->ncp_EPOutMaxPktSize,
                     TAG_END);
 
         KPRINTF(5, ("Max packet size %ld\n", ncp->ncp_EPOutMaxPktSize));
-        cdceth_encap_configure(ncp);
 
         ncp->ncp_ReadPending = NULL;
         ncp->ncp_WritePending = NULL;
-        {
-            ULONG bufsize = max(ncp->ncp_ReadBufSize, ncp->ncp_WriteBufSize);
-            if(!(ncp->ncp_ReadBuffer[0] = AllocVec(bufsize * 4, MEMF_PUBLIC|MEMF_CLEAR)))
-            {
-                KPRINTF(1, ("Out of memory for read buffer\n"));
-                break;
-            }
-            ncp->ncp_ReadBuffer[1] = ncp->ncp_ReadBuffer[0] + bufsize;
-            ncp->ncp_WriteBuffer[0] = ncp->ncp_ReadBuffer[1] + bufsize;
-            ncp->ncp_WriteBuffer[1] = ncp->ncp_WriteBuffer[0] + bufsize;
-        }
         ncp->ncp_Unit.unit_MsgPort.mp_SigBit = AllocSignal(-1);
         ncp->ncp_Unit.unit_MsgPort.mp_SigTask = thistask;
         ncp->ncp_Unit.unit_MsgPort.mp_Node.ln_Type = NT_MSGPORT;
@@ -1064,7 +1090,8 @@ struct NepClassEth * nAllocEth(void)
         {
             if((ncp->ncp_EP0Pipe = psdAllocPipe(ncp->ncp_Device, ncp->ncp_TaskMsgPort, NULL)))
             {
-                if((ncp->ncp_EPOutPipe = psdAllocPipe(ncp->ncp_Device, ncp->ncp_TaskMsgPort, ncp->ncp_EPOut)))
+                if(cdceth_start_function(ncp, cur_cfg) &&
+                   (ncp->ncp_EPOutPipe = psdAllocPipe(ncp->ncp_Device, ncp->ncp_TaskMsgPort, ncp->ncp_EPOut)))
                 {
                     /* Allow continuous retries without aborting on NAK timeouts. */
                     psdSetAttrs(PGA_PIPE, ncp->ncp_EPOutPipe,
@@ -1315,6 +1342,9 @@ static void cdceth_log_pipe_attrs(struct PsdPipe *pipe, BOOL allow_short, BOOL n
 }
 /* \\\ */
 
+/* The device's own multicast list (SET_ETHERNET_MULTICAST_FILTERS) is never
+   loaded: any wanted multicast address asks for all multicast, and the stack
+   filters what arrives (ECM 1.2 6.2.4). */
 static UWORD cdceth_build_packet_filter(struct NepClassEth *ncp)
 {
     UWORD filter = USB_CDC_PACKET_TYPE_DIRECTED | USB_CDC_PACKET_TYPE_BROADCAST;
@@ -1322,71 +1352,57 @@ static UWORD cdceth_build_packet_filter(struct NepClassEth *ncp)
     if(ncp->ncp_OpenFlags & SANA2OPF_PROM)
     {
         filter |= USB_CDC_PACKET_TYPE_PROMISCUOUS | USB_CDC_PACKET_TYPE_ALLMULTI;
-        filter |= USB_CDC_PACKET_TYPE_MULTICAST;
     } else if(ncp->ncp_Multicasts.lh_Head->ln_Succ) {
-        filter |= USB_CDC_PACKET_TYPE_MULTICAST;
+        filter |= USB_CDC_PACKET_TYPE_ALLMULTI;
     }
 
     return(filter);
 }
 /* \\\ */
 
-static BOOL cdceth_set_packet_filter(struct NepClassEth *ncp, UWORD filter)
+/* /// "nCDCRequest()" */
+/* Sends a class request to the CDC control interface on EP0 and returns the
+   pipe error. dir is URTF_IN or URTF_OUT. */
+LONG nCDCRequest(struct NepClassEth *ncp, UBYTE dir, UBYTE request, UWORD value, APTR data, ULONG len)
 {
     IPTR ifnum = 0;
-    UBYTE filter_payload[2];
-    LONG ioerr;
-
-    if(!(ncp->ncp_EP0Pipe && ncp->ncp_ControlInterface))
-    {
-        KPRINTF(5, ("No CDC control interface for packet filter setup, skipping.\n"));
-        return(FALSE);
-    }
 
     psdGetAttrs(PGA_INTERFACE, ncp->ncp_ControlInterface,
                 IFA_InterfaceNum, &ifnum,
                 TAG_END);
 
-    /* CDC SET_ETHERNET_PACKET_FILTER expects a two-byte payload. */
-    filter_payload[0] = (UBYTE) (filter & 0xff);
-    filter_payload[1] = (UBYTE) (filter >> 8);
+    /* psdPipeSetup(pipe, bmRequestType, bRequest, wValue, wIndex) */
+    psdPipeSetup(ncp->ncp_EP0Pipe, dir|URTF_CLASS|URTF_INTERFACE,
+                 request, value, ifnum);
+    return psdDoPipe(ncp->ncp_EP0Pipe, data, len);
+}
+/* \\\ */
 
-    KPRINTF(5, ("SET_ETHERNET_PACKET_FILTER bmReqType=0x%02lx bReq=0x%02lx wValue=0x%04lx wIndex=%ld len=2\n",
-                (ULONG) (URTF_CLASS|URTF_INTERFACE), (ULONG) UCDC_SET_ETHERNET_PACKET_FILTER,
-                (ULONG) filter, (long) ifnum));
+static BOOL cdceth_set_packet_filter(struct NepClassEth *ncp, UWORD filter)
+{
+    LONG ioerr;
 
-    /*
-     * psdPipeSetup() maps its fourth argument to wValue and fifth to wIndex.
-     * The CDC request expects the filter bitmap in wValue and the control
-     * interface number in wIndex, so pass them in that order even though the
-     * Poseidon call signature can be confusing.
-     */
-    psdPipeSetup(ncp->ncp_EP0Pipe,
-                 URTF_CLASS|URTF_INTERFACE,
-                 UCDC_SET_ETHERNET_PACKET_FILTER,
-                 (ULONG) filter,
-                 (ULONG) ifnum);
+    if(!(ncp->ncp_EP0Pipe && ncp->ncp_ControlInterface && ncp->ncp_FilterSupported))
+    {
+        KPRINTF(5, ("No packet filter on this function, skipping.\n"));
+        return(FALSE);
+    }
 
-    ioerr = psdDoPipe(ncp->ncp_EP0Pipe, filter_payload, sizeof(filter_payload));
+    KPRINTF(5, ("SET_ETHERNET_PACKET_FILTER wValue=0x%04lx\n", (ULONG) filter));
+
+    ioerr = nCDCRequest(ncp, URTF_OUT, UCDC_SET_ETHERNET_PACKET_FILTER, filter, NULL, 0);
     if(ioerr)
     {
         psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
                        "SET_ETHERNET_PACKET_FILTER failed: %s (%ld)",
                        psdNumToStr(NTS_IOERR, ioerr, "unknown"), ioerr);
 
-        /* Clear any stall on the default pipe so subsequent control transfers succeed. */
-        psdPipeSetup(ncp->ncp_EP0Pipe,
-                     URTF_OUT|URTF_STANDARD|URTF_ENDPOINT,
-                     USR_CLEAR_FEATURE,
-                     UFS_ENDPOINT_HALT,
-                     0);
-        psdDoPipe(ncp->ncp_EP0Pipe, NULL, 0);
-        ncp->ncp_FilterTried = TRUE;
+        /* (an EP0 protocol stall clears itself on the next SETUP - no
+           CLEAR_FEATURE needed or meaningful for the default pipe) */
         return(FALSE);
     }
 
-    KPRINTF(5, ("Packet filter configured for control iface %ld\n", (long) ifnum));
-    ncp->ncp_FilterTried = TRUE;
+    KPRINTF(5, ("Packet filter configured\n"));
     return(TRUE);
 }
 /* \\\ */
@@ -1533,17 +1549,6 @@ void nDoEvent(struct NepClassEth *ncp, ULONG events)
 /* \\\ */
 
 /* /// "support routines" */
-static
-inline void *callcopy(void *routine,
-                      void *from,
-                      void *to,
-                      ULONG len)
-{
-  void * (*call) (APTR, APTR, ULONG) = routine;
-
-  return (*call) (from, to, len);
-}
-
 #define callfilter CallHookPkt
 /* \\\ */
 
@@ -1583,6 +1588,7 @@ BOOL nWritePacket(struct NepClassEth *ncp, struct IOSana2Req *ioreq)
         ioreq->ios2_DataLength   = 0;
         ioreq->ios2_Req.io_Error = S2ERR_MTU_EXCEEDED;
         ioreq->ios2_WireError    = S2WERR_GENERIC_ERROR;
+        ReplyMsg((struct Message *) ioreq);
         return FALSE;
     }
 
@@ -1602,7 +1608,7 @@ BOOL nWritePacket(struct NepClassEth *ncp, struct IOSana2Req *ioreq)
     }
 
     /* Dma not available, fallback to regular copy */
-    if(callcopy(bufman->bm_CopyFromBuf, copydest, ioreq->ios2_Data, ioreq->ios2_DataLength) == NULL)
+    if(!nCallS2Copy(bufman->bm_CopyFromBuf, copydest, ioreq->ios2_Data, ioreq->ios2_DataLength))
     {
         KPRINTF(10, ("writepacket: copyfrom returned failure!\n"));
 
@@ -1615,6 +1621,7 @@ BOOL nWritePacket(struct NepClassEth *ncp, struct IOSana2Req *ioreq)
         ioreq->ios2_DataLength   = 0;
         ioreq->ios2_Req.io_Error = S2ERR_NO_RESOURCES;
         ioreq->ios2_WireError    = S2WERR_BUFF_ERROR;
+        ReplyMsg((struct Message *) ioreq);
         return FALSE;
     }
 
@@ -1718,8 +1725,8 @@ UWORD nReadIOReq(struct NepClassEth *ncp, struct EtherPacketHeader *eph, UWORD d
     }
 
     /* Finally copy the packet data! */
-    if(callcopy(((struct BufMan *) ioreq->ios2_BufferManagement)->bm_CopyToBuf,
-               ioreq->ios2_Data, copyfrom, ioreq->ios2_DataLength))
+    if(nCallS2Copy(((struct BufMan *) ioreq->ios2_BufferManagement)->bm_CopyToBuf,
+                   ioreq->ios2_Data, copyfrom, ioreq->ios2_DataLength))
     {
         DB(
         KPRINTF(5, ("readioreq: copytobuffed packet ior 0x%08lx, %04lx%08lx < %04lx%08lx, type %lu, %lu bytes, %s%s%s\n",
@@ -1786,7 +1793,7 @@ BOOL nReadPacket(struct NepClassEth *ncp, UBYTE *pktptr, ULONG pktlen)
     datasize = pktlen - sizeof(struct EtherPacketHeader);
 
     /* Is the packet datasize valid? */
-    if((pktlen >= ETHER_MIN_LEN) && (pktlen <= ETHER_MAX_LEN))
+    if(pktlen <= ETHER_MAX_LEN)
     {
         /* Update the packet statistics */
         if(stats)
@@ -1904,9 +1911,9 @@ void nGUITask()
         nGUITaskCleanup(ncp);
         return;
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
-        KPRINTF(10, ("Couldn't open poseidon.library.\n"));
+        KPRINTF(10, ("Couldn't open neptune.library.\n"));
         nGUITaskCleanup(ncp);
         return;
     }
@@ -1916,9 +1923,9 @@ void nGUITask()
         MUIA_Application_Version    , (IPTR)VERSION_STRING,
         MUIA_Application_Copyright  , (IPTR)"2025 The AROS Development Team.",
         MUIA_Application_Author     , (IPTR)"The AROS Development Team",
-        MUIA_Application_Description, (IPTR)"Settings for the cdceth.class",
+        MUIA_Application_Description, (IPTR)"Settings for the " CLASS_NAME,
         MUIA_Application_Base       , (IPTR)"CDCETH",
-        MUIA_Application_HelpFile   , (IPTR)"HELP:Poseidon.guide",
+        MUIA_Application_HelpFile   , (IPTR)"HELP:Neptune.guide",
         MUIA_Application_Menustrip  , (IPTR)MenustripObject,
             Child, (IPTR)MenuObjectT((IPTR)"Project"),
                 Child, (IPTR)(ncp->ncp_AboutMI = MenuitemObject,
@@ -2058,7 +2065,7 @@ void nGUITask()
                         if(pic)
                         {
                             psdAddCfgEntry(pic, ncp->ncp_CDC);
-                            psdSaveCfgToDisk(NULL, FALSE);
+                            psdSaveCfgToDisk(NULL);
                         }
                     }
                     if(ncp->ncp_Interface)
@@ -2075,7 +2082,7 @@ void nGUITask()
                             {
                                 if(retid != MUIV_Application_ReturnID_Quit)
                                 {
-                                    psdSaveCfgToDisk(NULL, FALSE);
+                                    psdSaveCfgToDisk(NULL);
                                 }
                                 retid = MUIV_Application_ReturnID_Quit;
                             }
@@ -2087,7 +2094,7 @@ void nGUITask()
                 }
 
                 case ID_ABOUT:
-                    MUI_RequestA(ncp->ncp_App, ncp->ncp_MainWindow, 0, NULL, "Groovy!", VERSION_STRING, NULL);
+                    NEP_CLASS_ABOUT(ncp->ncp_App, ncp->ncp_MainWindow);
                     break;
             }
             if(retid == MUIV_Application_ReturnID_Quit)

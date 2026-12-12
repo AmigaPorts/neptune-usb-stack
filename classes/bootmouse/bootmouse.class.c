@@ -1,8 +1,8 @@
 /*
  *----------------------------------------------------------------------------
- *                         bootmouse class for poseidon
+ *                         bootmouse class for Neptune
  *----------------------------------------------------------------------------
- *                   By Chris Hodges <chrisly@platon42.de>
+ * Based on the Poseidon bootmouse class by Chris Hodges <chrisly@platon42.de>.
  */
 
 #include "debug.h"
@@ -73,7 +73,7 @@ struct NepClassHid * usbAttemptInterfaceBinding(struct NepHidBase *nh, struct Ps
     IPTR proto;
 
     KPRINTF(1, ("nepHidAttemptInterfaceBinding(%08lx)\n", pif));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_Class, &ifclass,
@@ -105,7 +105,7 @@ struct NepClassHid * usbForceInterfaceBinding(struct NepHidBase *nh, struct PsdI
     struct Task *tmptask;
 
     KPRINTF(1, ("nepHidForceInterfaceBinding(%08lx)\n", pif));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_Config, &pc,
@@ -136,7 +136,7 @@ struct NepClassHid * usbForceInterfaceBinding(struct NepHidBase *nh, struct PsdI
 
             nLoadBindingConfig(nch);
 
-            psdSafeRawDoFmt(buf, 64, "bootmouse.class<%08lx>", nch);
+            psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx>", nch);
             nch->nch_ReadySignal = SIGB_SINGLE;
             nch->nch_ReadySigTask = FindTask(NULL);
             SetSignal(0, SIGF_SINGLE);
@@ -148,7 +148,7 @@ struct NepClassHid * usbForceInterfaceBinding(struct NepHidBase *nh, struct PsdI
                     nch->nch_ReadySigTask = NULL;
                     //FreeSignal(nch->nch_ReadySignal);
                     psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                   PSD_BOUND1_TXT("I'm pleased to introduce a mouse alliance to '%s'!"),
+                                   NEP_BOUND1_TXT,
                                    devname);
 
                     Forbid();
@@ -179,7 +179,7 @@ void usbReleaseInterfaceBinding(struct NepHidBase *nh, struct NepClassHid *nch)
     STRPTR devname;
 
     KPRINTF(1, ("nepHidReleaseInterfaceBinding(%08lx)\n", nch));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         nch->nch_ReadySignal = SIGB_SINGLE;
@@ -209,7 +209,7 @@ void usbReleaseInterfaceBinding(struct NepHidBase *nh, struct NepClassHid *nch)
         psdGetAttrs(PGA_CONFIG, pc, CA_Device, &pd, TAG_END);
         psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("A cat ate my mouse '%s'!"),
+                       NEP_RELEASED_TXT,
                        devname);
         Forbid();
         Remove(&nch->nch_Node);
@@ -340,7 +340,7 @@ BOOL nLoadClassConfig(struct NepHidBase *nh)
     {
         return(FALSE);
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -349,7 +349,7 @@ BOOL nLoadClassConfig(struct NepHidBase *nh)
     /* Create default config */
     nch->nch_CDC->cdc_ChunkID = AROS_LONG2BE(MAKE_ID('B','M','S','E'));
     nch->nch_CDC->cdc_Length = AROS_LONG2BE(sizeof(struct ClsDevCfg)-8);
-    nch->nch_CDC->cdc_Wheelmouse = FALSE;
+    nch->nch_CDC->cdc_Wheelmouse = TRUE;
     nch->nch_UsingDefaultCfg = TRUE;
     /* try to load default config */
     pic = psdGetClsCfg(libname);
@@ -386,7 +386,7 @@ BOOL nLoadBindingConfig(struct NepClassHid *nch)
     *nch->nch_CDC = *nh->nh_DummyNCH.nch_CDC;
     nch->nch_UsingDefaultCfg = TRUE;
 
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -415,7 +415,7 @@ LONG nOpenBindingCfgWindow(struct NepHidBase *nh, struct NepClassHid *nch)
 {
     struct Library *ps;
     KPRINTF(10, ("Opening GUI...\n"));
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -458,8 +458,8 @@ static void nSendEvent(struct NepClassHid *nch, UWORD cmd, UBYTE ieclass, UWORD 
 /* \\\ */
 
 /* /// "nProcessReport()" */
-/* One boot-protocol report from nch_EP1Buf. */
-static void nProcessReport(struct NepClassHid *nch)
+/* One boot-protocol report from nch_EP1Buf, `actual` bytes long. */
+static void nProcessReport(struct NepClassHid *nch, ULONG actual)
 {
     if(!nch->nch_SeenReport)
     {
@@ -492,7 +492,11 @@ static void nProcessReport(struct NepClassHid *nch)
 
     if(nch->nch_CDC->cdc_Wheelmouse)
     {
-        WORD wheel = ((BYTE *) bufreal)[3];
+        /* The boot protocol report defines three bytes: buttons, X, Y. Nearly
+           every wheel mouse sends the wheel as a fourth, but only take it when
+           the device really transferred it - otherwise this reads whatever the
+           buffer held before, and the pointer scrolls by itself. */
+        WORD wheel = (actual >= (ULONG) nch->nch_ReportOffset + 4) ? ((BYTE *) bufreal)[3] : 0;
 
         if(wheel != nch->nch_OldWheel)
         {
@@ -607,7 +611,7 @@ void nHidTask()
 
                     if(!ioerr)
                     {
-                        nProcessReport(nch);
+                        nProcessReport(nch, psdGetPipeActual(pp));
                         if(nch->nch_IdleArmed)
                         {
                             /* EP1 is not in flight here, so EP0 is ours */
@@ -642,7 +646,7 @@ struct NepClassHid * nAllocHid(void)
     nch = thistask->tc_UserData;
     do
     {
-        if(!(nch->nch_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+        if(!(nch->nch_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
         {
             Alert(AG_OpenLib);
             break;
@@ -673,10 +677,11 @@ struct NepClassHid * nAllocHid(void)
             {
                 if(!OpenDevice("input.device", 0, (struct IORequest *) nch->nch_InpIOReq, 0))
                 {
-                    nch->nch_InputBase = (struct Library *) nch->nch_InpIOReq->io_Device;
                     /* IND_ADDEVENT (V47) also drives input.device's own qualifier state,
-                       which is what the ROM boot menu samples for its both-buttons check. */
-                    nch->nch_InpCmd = (nch->nch_InputBase->lib_Version >= 47) ? IND_ADDEVENT : IND_WRITEEVENT;
+                       which is what the ROM boot menu samples for its both-buttons check.
+                       Only if the device lists it in its NSD query (nInputHasAddEvent,
+                       common.h): input.device 50.x is V50 but has another command 24. */
+                    nch->nch_InpCmd = nInputHasAddEvent(nch->nch_InpIOReq) ? IND_ADDEVENT : IND_WRITEEVENT;
                     if((nch->nch_TaskMsgPort = CreateMsgPort()))
                     {
                         if((nch->nch_EP0Pipe = psdAllocPipe(nch->nch_Device, nch->nch_TaskMsgPort, NULL)))
@@ -784,9 +789,9 @@ void nGUITask()
         nGUITaskCleanup(nch);
         return;
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
-        KPRINTF(10, ("Couldn't open poseidon.library.\n"));
+        KPRINTF(10, ("Couldn't open neptune.library.\n"));
         nGUITaskCleanup(nch);
         return;
     }
@@ -794,11 +799,11 @@ void nGUITask()
     nch->nch_App = ApplicationObject,
         MUIA_Application_Title      , (IPTR)libname,
         MUIA_Application_Version    , (IPTR)VERSION_STRING,
-        MUIA_Application_Copyright  , (IPTR)"�2002-2009 Chris Hodges",
+        MUIA_Application_Copyright  , (IPTR)"(C) 2002-2009 Chris Hodges",
         MUIA_Application_Author     , (IPTR)"Chris Hodges <chrisly@platon42.de>",
-        MUIA_Application_Description, (IPTR)"Settings for the bootmouse.class",
+        MUIA_Application_Description, (IPTR)"Settings for the " CLASS_NAME,
         MUIA_Application_Base       , (IPTR)"BOOTMOUSE",
-        MUIA_Application_HelpFile   , (IPTR)"HELP:Poseidon.guide",
+        MUIA_Application_HelpFile   , (IPTR)"HELP:Neptune.guide",
         MUIA_Application_Menustrip  , (IPTR)MenustripObject,
             Child, (IPTR)MenuObjectT((IPTR)"Project"),
                 Child, (IPTR)(nch->nch_AboutMI = MenuitemObject,
@@ -834,7 +839,7 @@ void nGUITask()
                 Child, (IPTR)HGroup, GroupFrameT((IPTR)(nch->nch_Interface ? "Device Settings" : "Default Device Settings")),
                     Child, (IPTR)HSpace(0),
                     Child, (IPTR)ColGroup(2),
-                        Child, (IPTR)Label((IPTR) "Experimental Wheelmouse support:"),
+                        Child, (IPTR)Label((IPTR) "Wheelmouse support:"),
                         Child, (IPTR)HGroup,
                             Child, (IPTR)(nch->nch_WheelmouseObj = ImageObject, ImageButtonFrame,
                                 MUIA_Background, MUII_ButtonBack,
@@ -939,7 +944,7 @@ void nGUITask()
                         {
                             if(psdAddCfgEntry(pic, nch->nch_CDC))
                             {
-                                psdSaveCfgToDisk(NULL, FALSE);
+                                psdSaveCfgToDisk(NULL);
                             }
                         }
                     }
@@ -957,7 +962,7 @@ void nGUITask()
                             {
                                 if(retid != MUIV_Application_ReturnID_Quit)
                                 {
-                                    psdSaveCfgToDisk(NULL, FALSE);
+                                    psdSaveCfgToDisk(NULL);
                                 }
                                 retid = MUIV_Application_ReturnID_Quit;
                             }
@@ -968,7 +973,7 @@ void nGUITask()
                     break;
 
                 case ID_ABOUT:
-                    MUI_RequestA(nch->nch_App, nch->nch_MainWindow, 0, NULL, PSD_OK_TXT("Blimey!"), VERSION_STRING, NULL);
+                    NEP_CLASS_ABOUT(nch->nch_App, nch->nch_MainWindow);
                     break;
             }
             if(retid == MUIV_Application_ReturnID_Quit)

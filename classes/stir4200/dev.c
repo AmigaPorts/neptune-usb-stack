@@ -14,8 +14,8 @@ DEVBASETYPEPTR devInit(DEVBASETYPEPTR base asm("d0"), BPTR seglist asm("a0"), st
     base->np_Library.lib_Node.ln_Type = NT_DEVICE;
     base->np_Library.lib_Node.ln_Name = DEVNAME;
     base->np_Library.lib_Flags        = LIBF_SUMUSED|LIBF_CHANGED;
-    base->np_Library.lib_Version      = POSEIDON_VERSION;
-    base->np_Library.lib_Revision     = POSEIDON_REVISION;
+    base->np_Library.lib_Version      = NEPTUNE_VERSION;
+    base->np_Library.lib_Revision     = NEPTUNE_REVISION;
     base->np_Library.lib_IdString     = VERSION_STRING;
 
     /* Store segment */
@@ -396,17 +396,17 @@ WORD cmdQueryDevice(struct IOIrDAReq *ioreq,
     }
     if((tag = FindTagItem(IRA_Copyright, taglist)))
     {
-        *((STRPTR *) tag->ti_Data) = "©2005-2009 Chris Hodges";
+        *((STRPTR *) tag->ti_Data) = "(C) 2005-2009 Chris Hodges";
         count++;
     }
     if((tag = FindTagItem(IRA_Version, taglist)))
     {
-        *((IPTR *) tag->ti_Data) = POSEIDON_VERSION;
+        *((IPTR *) tag->ti_Data) = NEPTUNE_VERSION;
         count++;
     }
     if((tag = FindTagItem(IRA_Revision, taglist)))
     {
-        *((IPTR *) tag->ti_Data) = POSEIDON_REVISION;
+        *((IPTR *) tag->ti_Data) = NEPTUNE_REVISION;
         count++;
     }
     if((tag = FindTagItem(IRA_DriverVersion, taglist)))

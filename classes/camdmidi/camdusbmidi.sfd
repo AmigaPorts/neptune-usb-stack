@@ -1,18 +1,18 @@
-==id $Id: camdusbmidi.sfd 6.0 $
-* "camdusbmidi.class"
-==base _NepHidBase
+==id $Id: camdusbmidi.sfd 6.3 $
+* "camdusbmidi.usbclass"
+==base _NepMidiBase
 ==basetype struct Library *
-==libname camdusbmidi.class
+==libname camdusbmidi.usbclass
 ==bias 30
 ==public
 ==include <exec/types.h>
 ==include <utility/tagitem.h>
-==include <libraries/poseidon.h>
-==include <libraries/usbclass.h>
+==include <libraries/neptune.h>
+==include <libraries/neptune_class.h>
 LONG usbGetAttrsA(ULONG type, APTR usbstruct, struct TagItem *taglist) (D0,A0,A1)
 LONG usbSetAttrsA(ULONG type, APTR usbstruct, struct TagItem *taglist) (D0,A0,A1)
 SIPTR usbDoMethodA(ULONG methodid, IPTR *methoddata) (D0,A1)
 ==reserve 7
 APTR usbCAMDOpenPort(APTR xmitfc, APTR recvfct, APTR userdata, STRPTR idstr, ULONG port) (A0,A1,A2,A3,D0)
-VOID usbCAMDClosePort(ULONG port, STRPTR idstr) (D0,A1)
+VOID usbCAMDClosePort(APTR adapter) (A0)
 ==end

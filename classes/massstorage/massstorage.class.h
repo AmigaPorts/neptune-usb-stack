@@ -26,7 +26,7 @@
 #include <devices/usb.h>
 #include <devices/usbhardware.h>
 #include <devices/usb_massstorage.h>
-#include <libraries/usbclass.h>
+#include <libraries/neptune_class.h>
 
 #include <string.h>
 #include <stddef.h>
@@ -45,7 +45,7 @@
 /* The "%s (%ld)" tail every transport uses to report an ioerr. A format
    FRAGMENT plus its two arguments rather than a helper function: string
    literal concatenation happens at translation time, so the emitted format
-   string - and therefore the message the user reads in Trident - is
+   string - and therefore the message the user reads in NeptuneUSB - is
    byte-identical to the hand-written form at every call site, while the
    psdNumToStr() boilerplate is spelled once.
    psdAddErrorMsg() carries no format attribute (the sfd cannot express one),
@@ -69,11 +69,18 @@ struct NepClassMS * nAllocMS(void);
 void nFreeMS(struct NepClassMS *ncm);
 
 BOOL nLoadClassConfig(struct NepMSBase *nh);
-BOOL nLoadBindingConfig(struct NepClassMS *ncm);
+BOOL nLoadBindingConfig(struct NepClassMS *ncm, BOOL announce);
+void nReapplyConfig(struct NepMSBase *nh);
+void nWakeUnitTask(struct NepClassMS *ncm);
+void nWakeTransport(struct NepClassMS *ncm);
 LONG nOpenBindingCfgWindow(struct NepMSBase *nh, struct NepClassMS *ncm);
 
 void nGUITaskCleanup(struct NepClassMS *ncm);
-BOOL nStoreConfig(struct NepClassMS *ncm);
+BOOL nStoreConfig(struct Library *ps, struct NepClassMS *ncm);
+BOOL nTryFallback(struct Library *ps, struct NepClassMS *ncm, ULONG flag,
+                  CONST_STRPTR name, BOOL enable, LONG rc);
+BOOL nApplyFallback(struct NepClassMS *ncm, ULONG flag, CONST_STRPTR name,
+                    BOOL enable, LONG rc);
 
 void nHexString(UBYTE *src, ULONG len, UBYTE *buf);
 
@@ -102,6 +109,7 @@ LONG nClearEndpointHaltMsg(struct NepClassMS *ncm, UWORD epnum, BOOL is_in);
 void nLockXFer(struct NepClassMS *ncm);
 void nUnlockXFer(struct NepClassMS *ncm);
 void nSetNakTimeout(struct NepClassMS *ncm, struct PsdPipe *pp, ULONG timeout_ms);
+ULONG nNakTimeoutMs(struct NepClassMS *ncm);
 void nApplyNakTimeout(struct NepClassMS *ncm, ULONG timeout_ms);
 UWORD nBuildRWCdb(UBYTE *cdb, BOOL iswrite, ULONG startblockhigh, ULONG startblock,
                   ULONG datalen, UWORD blockshift);

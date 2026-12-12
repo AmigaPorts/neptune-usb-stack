@@ -1,4 +1,4 @@
-/* dev.c - lan78xx.class
+/* dev.c - lan78xx.usbclass
  *
  * Based on usbcdceth.device by Chris Hodges.
  */
@@ -15,8 +15,8 @@ DEVBASETYPEPTR devInit(DEVBASETYPEPTR base asm("d0"), BPTR seglist asm("a0"), st
     base->np_Library.lib_Node.ln_Type = NT_DEVICE;
     base->np_Library.lib_Node.ln_Name = DEVNAME;
     base->np_Library.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
-    base->np_Library.lib_Version = POSEIDON_VERSION;
-    base->np_Library.lib_Revision = POSEIDON_REVISION;
+    base->np_Library.lib_Version = NEPTUNE_VERSION;
+    base->np_Library.lib_Revision = NEPTUNE_REVISION;
     base->np_Library.lib_IdString = VERSION_STRING;
 
     /* Store segment */
@@ -474,7 +474,7 @@ WORD cmdConfigInterface(struct NepClassEth *ncp, struct IOSana2Req *ioreq)
     }
 
     /* Check for valid address */
-    if (ioreq->ios2_SrcAddr[0] & 0x80) {
+    if (ioreq->ios2_SrcAddr[0] & 0x01) {
         Enable();
         return deverror(S2ERR_BAD_ADDRESS, S2WERR_SRC_ADDRESS);
     }

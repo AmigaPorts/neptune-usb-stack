@@ -1,8 +1,8 @@
 /*
  *----------------------------------------------------------------------------
- *                         bluetooth class for poseidon
+ *                         bluetooth class for Neptune
  *----------------------------------------------------------------------------
- *                   By Chris Hodges <chrisly@platon42.de>
+ * Based on the Poseidon bluetooth class by Chris Hodges <chrisly@platon42.de>.
  */
 
 #include "debug.h"
@@ -28,6 +28,11 @@ int libInit(struct NepBTBase * nh)
 {
     struct NepClassBT *ncp;
     struct NepBTBase *ret = NULL;
+
+    if(nDevNameTaken(DEVNAME))
+    {
+        return FALSE;
+    }
 
     KPRINTF(10, ("libInit nh: 0x%08lx SysBase: 0x%08lx\n", nh, EXEC_BASE_NAME));
 
@@ -109,7 +114,7 @@ int libExpunge(struct NepBTBase * nh)
 
         nh->nh_DevBase->np_Library.lib_OpenCnt--;
         RemDevice((struct Device *) nh->nh_DevBase);
-        KPRINTF(5, ("libExpunge: Unloading done! bluetooth.class expunged!\n\n"));
+        KPRINTF(5, ("libExpunge: Unloading done! bluetooth.usbclass expunged!\n\n"));
     } else {
         KPRINTF(5, ("libExpunge: Could not expunge, LIBF_DELEXP set!\n"));
         return(FALSE);
@@ -135,15 +140,34 @@ struct NepClassBT * usbAttemptInterfaceBinding(struct NepBTBase *nh, struct PsdI
     IPTR proto;
 
     KPRINTF(1, ("nepBTAttemptInterfaceBinding(%08lx)\n", pif));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
+        struct PsdConfig *pc = NULL;
+        struct PsdDevice *pd = NULL;
+        IPTR vendid = 0;
+
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_Class, &ifclass,
                     IFA_SubClass, &subclass,
                     IFA_Protocol, &proto,
+                    IFA_Config, &pc,
                     TAG_DONE);
+        if(pc)
+            psdGetAttrs(PGA_CONFIG, pc, CA_Device, &pd, TAG_DONE);
+        if(pd)
+            psdGetAttrs(PGA_DEVICE, pd, DA_VendorID, &vendid, TAG_DONE);
         CloseLibrary(ps);
-        if((ifclass == BLUETOOTH_CLASSCODE) &&
+        /*
+         * Broadcom dongles (BCM20702 and relatives, including OEM-branded
+         * ones that keep Broadcom's vendor ID) present the standard HCI
+         * interface with the vendor-specific class code ff/01/01 instead
+         * of e0/01/01. Accept that only for Broadcom's vendor ID, as Linux
+         * btusb does, so unrelated vendor-class devices are not claimed;
+         * the endpoint check below still requires bulk-in, bulk-out and
+         * interrupt-in.
+         */
+        if(((ifclass == BLUETOOTH_CLASSCODE) ||
+            ((ifclass == 0xff) && (vendid == 0x0a5c))) &&
            (subclass == BLUETOOTH_RF_SUBCLASS) &&
            (proto == BLUETOOTH_PROTO_PRG))
         {
@@ -195,7 +219,7 @@ struct NepClassBT * usbForceInterfaceBinding(struct NepBTBase *nh, struct PsdInt
     struct Task *tmptask;
 
     KPRINTF(1, ("nepBTAttemptInterfaceBinding(%08lx)\n", pif));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_InterfaceNum, &ifnum,
@@ -231,7 +255,7 @@ struct NepClassBT * usbForceInterfaceBinding(struct NepBTBase *nh, struct PsdInt
         if(!unitfound)
         {
             /* as units are freed in the expunge-vector, the memory is
-               outside the scope of the poseidon library */
+               outside the scope of neptune.library */
             if(!(ncp = AllocVec(sizeof(struct NepClassBT), MEMF_PUBLIC|MEMF_CLEAR)))
             {
                 Permit();
@@ -251,6 +275,7 @@ struct NepClassBT * usbForceInterfaceBinding(struct NepBTBase *nh, struct PsdInt
             NewList(&ncp->ncp_Unit.unit_MsgPort.mp_MsgList);
             NewList(&ncp->ncp_ReadQueue);
             NewList(&ncp->ncp_WriteQueue);
+            NewList(&ncp->ncp_CmdQueue);
             AddTail(&nh->nh_Units, &ncp->ncp_Unit.unit_MsgPort.mp_Node);
         }
         ncp->ncp_ClsBase = nh;
@@ -287,7 +312,7 @@ struct NepClassBT * usbForceInterfaceBinding(struct NepBTBase *nh, struct PsdInt
         ncp->ncp_UnitNo = unitno;
         Permit();
 
-        psdSafeRawDoFmt(buf, 64, "bluetooth.class<%08lx>", ncp);
+        psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx>", ncp);
         ncp->ncp_ReadySignal = SIGB_SINGLE;
         ncp->ncp_ReadySigTask = FindTask(NULL);
         SetSignal(0, SIGF_SINGLE);
@@ -299,7 +324,7 @@ struct NepClassBT * usbForceInterfaceBinding(struct NepBTBase *nh, struct PsdInt
                 ncp->ncp_ReadySigTask = NULL;
                 //FreeSignal(ncp->ncp_ReadySignal);
                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               PSD_BOUND_TXT("I've got blue teeth with '%s' through %s unit %ld!"),
+                               NEP_BOUND_TXT,
                                devname, nh->nh_DevBase->np_Library.lib_Node.ln_Name,
                                ncp->ncp_UnitNo);
 
@@ -328,7 +353,7 @@ void usbReleaseInterfaceBinding(struct NepBTBase *nh, struct NepClassBT *ncp)
     STRPTR devname;
 
     KPRINTF(1, ("nepBTReleaseInterfaceBinding(%08lx)\n", ncp));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         ncp->ncp_ReadySignal = SIGB_SINGLE;
@@ -345,7 +370,7 @@ void usbReleaseInterfaceBinding(struct NepBTBase *nh, struct NepClassBT *ncp)
         //FreeSignal(ncp->ncp_ReadySignal);
         psdGetAttrs(PGA_DEVICE, ncp->ncp_Device, DA_ProductName, &devname, TAG_END);
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("'%s' lost all its teeth."),
+                       NEP_RELEASED_TXT,
                        devname);
         /*psdFreeVec(ncp);*/
         CloseLibrary(ps);
@@ -472,7 +497,7 @@ BOOL nLoadClassConfig(struct NepBTBase *nh)
     {
         return(FALSE);
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -518,7 +543,7 @@ BOOL nLoadBindingConfig(struct NepClassBT *ncp)
     *ncp->ncp_CDC = *nh->nh_DummyNCP.ncp_CDC;
     ncp->ncp_UsingDefaultCfg = TRUE;
 
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -547,7 +572,7 @@ LONG nOpenBindingCfgWindow(struct NepBTBase *nh, struct NepClassBT *ncp)
 {
     struct Library *ps;
     KPRINTF(10, ("Opening GUI...\n"));
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -658,8 +683,29 @@ void nBTTask()
                     if((bem = ncp->ncp_CurrEventMsg))
                     {
                         len = psdGetPipeActual(pp);
+                        if(ioerr)
+                        {
+                            /* The partial event cannot be trusted; restart
+                               reception at an event boundary. Leaving the
+                               request unissued would stop all event delivery. */
+                            bem->bem_Msg.mn_Length = 0;
+                            /* Not at once: a pipe that fails every transfer
+                               would otherwise spin this task and flood the
+                               error log. */
+                            psdDelayMS(20);
+                            psdSendPipe(ncp->ncp_EPEventIntPipe, &bem->bem_Event, ncp->ncp_EPEventIntMaxPktSize);
+                            continue;
+                        }
                         bem->bem_Msg.mn_Length += len;
-                        if(bem->bem_Msg.mn_Length >= 2)
+                        if(bem->bem_Msg.mn_Length < 2)
+                        {
+                            /* Header not complete yet (zero-length or
+                               one-byte transfer): keep reading. */
+                            psdSendPipe(ncp->ncp_EPEventIntPipe,
+                                        (((UBYTE *) &bem->bem_Event.bhe_EventType) + bem->bem_Msg.mn_Length),
+                                        ncp->ncp_EPEventIntMaxPktSize - bem->bem_Msg.mn_Length);
+                        }
+                        else
                         {
                             if(bem->bem_Msg.mn_Length < bem->bem_Event.bhe_PayloadLength+2)
                             {
@@ -695,6 +741,24 @@ void nBTTask()
                                 nIssueEventReq(ncp);
                             }
                         }
+                    }
+                }
+                else if(pp == ncp->ncp_EPCmdPipe)
+                {
+                    if((ioreq = ncp->ncp_CmdPending))
+                    {
+                        ioerr = psdGetPipeError(pp);
+                        ioreq->iobt_Actual = psdGetPipeActual(pp);
+                        if(ioerr)
+                        {
+                            psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
+                                           "BT HCI command transmit failed: %s (%ld)",
+                                           psdNumToStr(NTS_IOERR, ioerr, "unknown"), ioerr);
+                        }
+                        ioreq->iobt_Req.io_Error = ioerr;
+                        KPRINTF(10, ("Actual/Length: %ld/%ld\n", ioreq->iobt_Actual, ioreq->iobt_Length));
+                        ReplyMsg((struct Message *) ioreq);
+                        ncp->ncp_CmdPending = NULL;
                     }
                 }
                 else if(pp == ncp->ncp_EPACLOutPipe)
@@ -756,19 +820,28 @@ void nBTTask()
                     case BTCMD_WRITEHCI:
                         KPRINTF(10, ("WriteHCI: %04lx (%ld)\n",
                                      *((UWORD *) ioreq->iobt_Data), ((UBYTE *) ioreq->iobt_Data)[2]));
-                        psdPipeSetup(ncp->ncp_EPCmdPipe, URTF_CLASS|URTF_DEVICE,
-                                     0, 0, 0);
-                        ioreq->iobt_Req.io_Error = psdDoPipe(ncp->ncp_EPCmdPipe, ioreq->iobt_Data, ioreq->iobt_Length);
-                        ioreq->iobt_Actual = psdGetPipeActual(ncp->ncp_EPCmdPipe);
-
-                        KPRINTF(10, ("Actual/Length: %ld\n", ioreq->iobt_Actual, ioreq->iobt_Length));
-                        ReplyMsg((struct Message *) ioreq);
+                        /* Sent asynchronously: while the control transfer is in
+                           flight the task must keep re-arming the event pipe,
+                           otherwise a controller with a full event queue holds
+                           the command until the queue drains. */
+                        ioreq->iobt_Actual = 0;
+                        Forbid();
+                        AddTail(&ncp->ncp_CmdQueue, &ioreq->iobt_Req.io_Message.mn_Node);
+                        Permit();
                         break;
 
                     case CMD_RESET:
                         // nop
                         /* Reset does a flush too */
                     case CMD_FLUSH:
+                        ioreq2 = (struct IOBTHCIReq *) ncp->ncp_CmdQueue.lh_Head;
+                        while(ioreq2->iobt_Req.io_Message.mn_Node.ln_Succ)
+                        {
+                            Remove((struct Node *) ioreq2);
+                            ioreq2->iobt_Req.io_Error = IOERR_ABORTED;
+                            ReplyMsg((struct Message *) ioreq2);
+                            ioreq2 = (struct IOBTHCIReq *) ncp->ncp_CmdQueue.lh_Head;
+                        }
                         ioreq2 = (struct IOBTHCIReq *) ncp->ncp_WriteQueue.lh_Head;
                         while(ioreq2->iobt_Req.io_Message.mn_Node.ln_Succ)
                         {
@@ -810,6 +883,17 @@ void nBTTask()
                         break;
                 }
             }
+            ioreq = (struct IOBTHCIReq *) ncp->ncp_CmdQueue.lh_Head;
+            if((!ncp->ncp_CmdPending) && ioreq->iobt_Req.io_Message.mn_Node.ln_Succ)
+            {
+                Remove((struct Node *) ioreq);
+                ncp->ncp_CmdPending = ioreq;
+                KPRINTF(10, ("WriteHCI: %04lx (%ld)\n",
+                             *((UWORD *) ioreq->iobt_Data), ((UBYTE *) ioreq->iobt_Data)[2]));
+                psdPipeSetup(ncp->ncp_EPCmdPipe, URTF_CLASS|URTF_DEVICE,
+                             0, 0, 0);
+                psdSendPipe(ncp->ncp_EPCmdPipe, ioreq->iobt_Data, ioreq->iobt_Length);
+            }
             ioreq = (struct IOBTHCIReq *) ncp->ncp_WriteQueue.lh_Head;
             if((!ncp->ncp_WritePending) && ioreq->iobt_Req.io_Message.mn_Node.ln_Succ)
             {
@@ -830,6 +914,15 @@ void nBTTask()
         /* Now remove all requests still pending *anywhere* */
         ncp->ncp_DenyRequests = TRUE;
         /* Current transfers */
+        if((ioreq = ncp->ncp_CmdPending))
+        {
+            KPRINTF(1, ("Aborting pending command...\n"));
+            psdAbortPipe(ncp->ncp_EPCmdPipe);
+            psdWaitPipe(ncp->ncp_EPCmdPipe);
+            ioreq->iobt_Req.io_Error = IOERR_ABORTED;
+            ReplyMsg((struct Message *) ioreq);
+            ncp->ncp_CmdPending = NULL;
+        }
         if((ioreq = ncp->ncp_WritePending))
         {
             KPRINTF(1, ("Aborting pending write...\n"));
@@ -856,7 +949,16 @@ void nBTTask()
             psdFreeVec(ncp->ncp_CurrEventMsg);
             ncp->ncp_CurrEventMsg = NULL;
         }
-        /* Read/Write queues */
+        /* Command/Read/Write queues */
+        ioreq = (struct IOBTHCIReq *) ncp->ncp_CmdQueue.lh_Head;
+        while(ioreq->iobt_Req.io_Message.mn_Node.ln_Succ)
+        {
+            KPRINTF(1, ("Removing command request...\n"));
+            Remove((struct Node *) ioreq);
+            ioreq->iobt_Req.io_Error = IOERR_ABORTED;
+            ReplyMsg((struct Message *) ioreq);
+            ioreq = (struct IOBTHCIReq *) ncp->ncp_CmdQueue.lh_Head;
+        }
         ioreq = (struct IOBTHCIReq *) ncp->ncp_WriteQueue.lh_Head;
         while(ioreq->iobt_Req.io_Message.mn_Node.ln_Succ)
         {
@@ -900,7 +1002,7 @@ struct NepClassBT * nAllocBT(void)
     do
     {
         ncp = thistask->tc_UserData;
-        if(!(ncp->ncp_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+        if(!(ncp->ncp_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
         {
             Alert(AG_OpenLib);
             break;
@@ -1076,9 +1178,9 @@ void nGUITask()
         nGUITaskCleanup(ncp);
         return;
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
-        KPRINTF(10, ("Couldn't open poseidon.library.\n"));
+        KPRINTF(10, ("Couldn't open neptune.library.\n"));
         nGUITaskCleanup(ncp);
         return;
     }
@@ -1086,11 +1188,11 @@ void nGUITask()
     ncp->ncp_App = ApplicationObject,
         MUIA_Application_Title      , (IPTR)libname,
         MUIA_Application_Version    , (IPTR)VERSION_STRING,
-        MUIA_Application_Copyright  , (IPTR)"©2005-2009 Chris Hodges",
+        MUIA_Application_Copyright  , (IPTR)"(C) 2005-2009 Chris Hodges",
         MUIA_Application_Author     , (IPTR)"Chris Hodges <chrisly@platon42.de>",
-        MUIA_Application_Description, (IPTR)"Settings for the bluetooth.class",
+        MUIA_Application_Description, (IPTR)"Settings for the " CLASS_NAME,
         MUIA_Application_Base       , (IPTR)"BLUETOOTH",
-        MUIA_Application_HelpFile   , (IPTR)"HELP:Poseidon.guide",
+        MUIA_Application_HelpFile   , (IPTR)"HELP:Neptune.guide",
         MUIA_Application_Menustrip  , (IPTR)MenustripObject,
             Child, (IPTR)MenuObjectT((IPTR)"Project"),
                 Child, (IPTR)(ncp->ncp_AboutMI = MenuitemObject,
@@ -1240,7 +1342,7 @@ void nGUITask()
                         {
                             if(psdAddCfgEntry(pic, ncp->ncp_CDC))
                             {
-                                psdSaveCfgToDisk(NULL, FALSE);
+                                psdSaveCfgToDisk(NULL);
                             }
                         }
                     }
@@ -1258,7 +1360,7 @@ void nGUITask()
                             {
                                 if(retid != MUIV_Application_ReturnID_Quit)
                                 {
-                                    psdSaveCfgToDisk(NULL, FALSE);
+                                    psdSaveCfgToDisk(NULL);
                                 }
                                 retid = MUIV_Application_ReturnID_Quit;
                             }
@@ -1269,7 +1371,7 @@ void nGUITask()
                     break;
 
                 case ID_ABOUT:
-                    MUI_RequestA(ncp->ncp_App, ncp->ncp_MainWindow, 0, NULL, PSD_OK_TXT("Blimey!"), VERSION_STRING, NULL);
+                    NEP_CLASS_ABOUT(ncp->ncp_App, ncp->ncp_MainWindow);
                     break;
             }
             if(retid == MUIV_Application_ReturnID_Quit)

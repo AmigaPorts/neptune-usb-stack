@@ -1,8 +1,8 @@
 /*
  *----------------------------------------------------------------------------
- *                         hid class for poseidon
+ *                         hid class for Neptune
  *----------------------------------------------------------------------------
- *                   By Chris Hodges <chrisly@platon42.de>
+ * Based on the Poseidon hid class by Chris Hodges <chrisly@platon42.de>.
  */
 
 #include "debug.h"
@@ -122,6 +122,9 @@ int libExpunge(struct NepHidBase * nh)
             if(ourvec != nSetJoyPortAttrsA)
             {
                 SetFunction(nh->nh_LowLevelBase, -22 * LIB_VECTSIZE, ourvec);
+                /* a refusal leaves both patches as they were: ours goes back on the
+                   first vector, which was restored above */
+                SetFunction(nh->nh_LowLevelBase, -5 * LIB_VECTSIZE, (ULONG (*)(void)) nReadJoyPort);
                 Enable();
                 return(FALSE); /* we couldn't remove the patch! */
             }
@@ -135,7 +138,7 @@ int libExpunge(struct NepHidBase * nh)
 
     FreeVec(nh->nh_DummyNCH.nch_CDC);
 
-    KPRINTF(5, ("libExpunge: Unloading done! hid.class expunged!\n\n"));
+    KPRINTF(5, ("libExpunge: Unloading done! hid.usbclass expunged!\n\n"));
 
     return(TRUE);
 }
@@ -157,7 +160,7 @@ struct NepClassHid * usbAttemptInterfaceBinding(struct NepHidBase *nh, struct Ps
     //IPTR proto;
 
     KPRINTF(1, ("nepHidAttemptInterfaceBinding(%08lx)\n", pif));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_Class, &ifclass,
@@ -191,7 +194,7 @@ struct NepClassHid * usbForceInterfaceBinding(struct NepHidBase *nh, struct PsdI
     KPRINTF(1, ("nepHidForceInterfaceBinding(%08lx)\n", pif));
 
     nInstallLLPatch(nh);
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_INTERFACE, pif,
                     IFA_Config, &pc,
@@ -222,7 +225,7 @@ struct NepClassHid * usbForceInterfaceBinding(struct NepHidBase *nh, struct PsdI
 
             nLoadBindingConfig(nch, FALSE);
 
-            psdSafeRawDoFmt(buf, 64, "hid.class<%08lx>", nch);
+            psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx>", nch);
             nch->nch_ReadySignal = SIGB_SINGLE;
             nch->nch_ReadySigTask = FindTask(NULL);
             SetSignal(0, SIGF_SINGLE);
@@ -235,7 +238,7 @@ struct NepClassHid * usbForceInterfaceBinding(struct NepHidBase *nh, struct PsdI
                     nch->nch_ReadySigTask = NULL;
                     //FreeSignal(nch->nch_ReadySignal);
                     psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                   PSD_BOUND1_TXT("HID the road, '%s'!"),
+                                   NEP_BOUND1_TXT,
                                    devname);
                     Forbid();
                     AddTail(&nh->nh_Interfaces, &nch->nch_Node);
@@ -244,6 +247,11 @@ struct NepClassHid * usbForceInterfaceBinding(struct NepHidBase *nh, struct PsdI
                     return(nch);
                 }
             }
+            psdAddErrorMsg(RETURN_ERROR, (STRPTR) libname,
+                           "binding FAILED '%s' if=%s: %s",
+                           devname, ifidstr,
+                           tmptask ? (STRPTR) "task died during init"
+                                   : (STRPTR) "psdSpawnSubTask failed");
             nch->nch_ReadySigTask = NULL;
             //FreeSignal(nch->nch_ReadySignal);
             psdFreeVec(nch->nch_CDC);
@@ -264,7 +272,7 @@ void usbReleaseInterfaceBinding(struct NepHidBase *nh, struct NepClassHid *nch)
     STRPTR devname;
 
     KPRINTF(1, ("nepHidReleaseInterfaceBinding(%08lx)\n", nch));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         nch->nch_ReadySignal = SIGB_SINGLE;
@@ -305,7 +313,7 @@ void usbReleaseInterfaceBinding(struct NepHidBase *nh, struct NepClassHid *nch)
         psdGetAttrs(PGA_CONFIG, pc, CA_Device, &pd, TAG_END);
         psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("And don't you come back no more, '%s'!"),
+                       NEP_RELEASED_TXT,
                        devname);
         Forbid();
         Remove(&nch->nch_Node);
@@ -430,7 +438,7 @@ IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struc
             nch = (struct NepClassHid *) methoddata[0];
             nch->nch_Running = FALSE;
             /* Quiesce the int-IN pipe before SET_SUSPEND(1) parks the rings
-               (mirrors hub.class).  No psdWaitPipe here: this runs in the
+               (mirrors hub.usbclass).  No psdWaitPipe here: this runs in the
                caller's task, the reply lands on the hid task's port and its
                loop reaps it; resume resubmits. */
             if(nch->nch_EPInPipe)
@@ -484,7 +492,7 @@ void nInstallLLPatch(struct NepHidBase *nh)
                 /* nh_LLOldSetJoyPortAttrsA stays NULL, which is how libExpunge() knows not to
                    unpatch a vector we never touched -- a live jump table entry is never NULL. */
                 struct Library *ps;
-                if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+                if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
                 {
                     psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
                                    "This lowlevel.library (V%ld.%ld) has no SetJoyPortAttrs(). USB pads "
@@ -514,7 +522,7 @@ BOOL nLoadClassConfig(struct NepHidBase *nh)
     {
         return(FALSE);
     }
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -611,7 +619,7 @@ BOOL nLoadBindingConfig(struct NepClassHid *nch, BOOL gui)
     nch->nch_KeymapCfg = nh->nh_DummyNCH.nch_KeymapCfg;
     nch->nch_UsingDefaultCfg = TRUE;
 
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -661,7 +669,7 @@ LONG nOpenBindingCfgWindow(struct NepHidBase *nh, struct NepClassHid *nch)
 {
     struct Library *ps;
     KPRINTF(10, ("Opening GUI...\n"));
-    if(!(ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if(!(ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         return(FALSE);
     }
@@ -987,19 +995,21 @@ void nHidTask()
                                     if(errcount > 20)
                                     {
                                         psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
-                                                       PSD_GIVEUP_TXT);
+                                                       NEP_GIVEUP_TXT);
                                         sigs |= SIGBREAKF_CTRL_C;
                                     }
                                 }
                                 lastioerr = ioerr;
+                                if(ioerr == UHIOERR_STALL)
                                 {
+                                    /* only a STALL means a halted endpoint; the old
+                                       unconditional clear reset the device's data
+                                       toggle on errors that halted nothing */
                                     IPTR epnum;
                                     psdGetAttrs(PGA_ENDPOINT, nch->nch_EPIn,
                                                 EA_EndpointNum, &epnum,
                                                 TAG_END);
-                                    psdPipeSetup(nch->nch_EP0Pipe, URTF_STANDARD|URTF_ENDPOINT,
-                                                 USR_CLEAR_FEATURE, UFS_ENDPOINT_HALT, (ULONG) epnum|URTF_IN);
-                                    ioerr = psdDoPipe(nch->nch_EP0Pipe, NULL, 0);
+                                    psdClearEndpointHalt(nch->nch_EP0Pipe, (ULONG) epnum|URTF_IN);
                                 }
                                 psdDelayMS(50);
                             }
@@ -1107,7 +1117,7 @@ struct NepClassHid * nAllocHid(void)
     NewList(&nch->nch_HidReports);
     do
     {
-        if(!(nch->nch_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+        if(!(nch->nch_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
         {
             Alert(AG_OpenLib);
             break;
@@ -1148,21 +1158,24 @@ struct NepClassHid * nAllocHid(void)
                     /* IND_ADDEVENT is V47 (AmigaOS 3.2). It differs from IND_WRITEEVENT only in
                        nudging input.device's own state machine, which is what lets a held key
                        auto-repeat. On anything older the command does not exist at all and every
-                       event sent with it would be dropped with IOERR_NOCMD -- so below V47 we send
-                       everything with IND_WRITEEVENT, exactly as the boot mouse/keyboard classes
-                       always have, and lose only the repeat. */
-                    nch->nch_OS4Hack = (InputBase->lib_Version >= 47);
+                       event sent with it would be dropped with IOERR_NOCMD; on the 68k
+                       input.device 50.x the same number is another command, and a key sent
+                       with it never stops repeating. So it is used only when the device lists
+                       it in its NSCMD_DEVICEQUERY answer (nInputHasAddEvent, common.h); otherwise
+                       everything goes with IND_WRITEEVENT and at most the repeat is lost. */
+                    nch->nch_OS4Hack = nInputHasAddEvent(nch->nch_InpIOReq);
                     nch->nch_ClsBase->nh_OS4Hack = nch->nch_OS4Hack;
                     if(nch->nch_OS4Hack)
                     {
                         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                       "input.device is V47, using IND_ADDEVENT: held keys repeat "
-                                       "and the input state follows USB input.");
+                                       "input.device V%ld.%ld supports IND_ADDEVENT: held keys repeat "
+                                       "and the input state follows USB input.",
+                                       (ULONG) InputBase->lib_Version, (ULONG) InputBase->lib_Revision);
                     } else {
                         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                       "input.device is V%ld (pre-3.2), using IND_WRITEEVENT. Keys and "
-                                       "mouse work, but held keys will not auto-repeat.",
-                                       (ULONG) InputBase->lib_Version);
+                                       "input.device V%ld.%ld has no IND_ADDEVENT, using IND_WRITEEVENT. Keys and "
+                                       "mouse work, but held keys may not auto-repeat.",
+                                       (ULONG) InputBase->lib_Version, (ULONG) InputBase->lib_Revision);
                     }
 
                     if((nch->nch_TaskMsgPort = CreateMsgPort()))
@@ -1259,7 +1272,7 @@ struct NepClassHid * nAllocHid(void)
                             {
                                 struct TagItem usbd_tags[] =
                                 {
-                                    {aHidd_Name,               (IPTR)"hid.class"       },
+                                    {aHidd_Name,               (IPTR)"hid.usbclass"       },
                                     {aHidd_HardwareName,        (IPTR)"USB Human Interface Device"       },
                                     {aHidd_Producer,            0       },
                             #define USBD_TAG_VEND 2
@@ -2164,7 +2177,7 @@ BOOL nReadReports(struct NepClassHid *nch)
                                    1, psdNumToStr(NTS_IOERR, ioerr, "unknown"), ioerr);
                 }
             } else {
-                psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("Retry successful.", "Burstroem retry successful ;)"));
+                psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Retry successful.");
             }
         }
         actlen = psdGetPipeActual(nch->nch_EP0Pipe);
@@ -2196,7 +2209,7 @@ BOOL nReadReports(struct NepClassHid *nch)
                 ioerr = psdDoPipe(nch->nch_EP0Pipe, nch->nch_HidDesc, (ULONG) buf[0]);
                 if(!ioerr)
                 {
-                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("Retry successful.", "Burstroem retry successful ;)"));
+                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Retry successful.");
                 }
             }
             if(!ioerr)
@@ -3097,7 +3110,7 @@ BOOL nParseReport(struct NepClassHid *nch, struct NepHidReport *nhr)
                                         nhc->nhc_Usage = nhc->nhc_Parent->nhc_Usage;
                                         nhc->nhc_Name = psdCopyStr(nhc->nhc_Parent->nhc_Name);
                                     } else {
-                                        nhc->nhc_Name = psdCopyStr(psdTxt("(unnamed)", "Argl!"));
+                                        nhc->nhc_Name = psdCopyStr("(unnamed)");
                                     }
                                 }
                             }
@@ -6544,7 +6557,7 @@ void nSendRawKeyCmd(struct NepClassHid *nch, UWORD key, UWORD cmd)
 /* \\\ */
 
 /* /// "nSendRawKey()" */
-/* A key edge. IND_ADDEVENT on V47 so input.device tracks it (qualifier state,
+/* A key edge. IND_ADDEVENT if it has it, so input.device tracks it (qualifier state,
    auto-repeat until the matching up arrives). nch_LastRawKey is what nCheckReset
    reads: the event itself is destroyed by the DoIO (input.doc). */
 void nSendRawKey(struct NepClassHid *nch, UWORD key)
@@ -6978,17 +6991,14 @@ void nInstallLastActionHero(struct NepClassHid *nch)
             if(!nh->nh_DispatcherTask)
             {
                 psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
-                               psdTxt("Could not create the action subtask.",
-                       "It's your fault! I'm sure! Couldn't create subtask for launching!"));
+                               "Could not create the action subtask.");
             } else {
                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               psdTxt("Action subtask started.",
-                       "Last Action Hero successfully launched!"));
+                               "Action subtask started.");
             }
         } else {
             psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
-                           psdTxt("Could not create the action subtask.",
-                       "It's your fault! I'm sure! Couldn't create subtask for launching!"));
+                           "Could not create the action subtask.");
         }
         nh->nh_ReadySigTask = NULL;
         //FreeSignal(nh->nh_ReadySignal);
@@ -7039,7 +7049,7 @@ void nDispatcherTask()
                         if(!nh->nh_DTBase || !nh->nh_CxBase)
                         {
                             struct Library *ps;
-                            if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+                            if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
                             {
                                 if(!nh->nh_DTBase)
                                 {
@@ -7127,10 +7137,6 @@ void nDispatcherTask()
 /* \\\ */
 
 /* /// "nLastActionHero()" */
-/* The file-scope `#define ps` above was undef'd before nDispatcherTask();
-   NepHidBase carries no poseidon base, so re-point it at the bound instance
-   here -- psdTxt() and every psd* call below need it. */
-#define ps nch->nch_Base
 void nLastActionHero(struct NepHidBase *nh)
 {
     ULONG sigmask;
@@ -7157,21 +7163,19 @@ void nLastActionHero(struct NepHidBase *nh)
                     strcat(buf, ">");
                     if(!nSendKeyString(nh, buf))
                     {
-                        nEasyRequest(nh, psdTxt("Unknown vanilla key name '%s'.",
-                                     "'%s' is no good. Really."), PSD_OK_TXT("Argl!"), nha->nha_VanillaString);
+                        nEasyRequest(nh, "Unknown vanilla key name '%s'.", "OK", nha->nha_VanillaString);
                     }
                     break;
 
                 case HUA_KEYSTRING:
                     if(!nSendKeyString(nh, nha->nha_KeyString))
                     {
-                        nEasyRequest(nh, psdTxt("Unknown key name '%s'.",
-                                     "Don't you ever say\n'%s'\nto me again!"), PSD_OK_TXT("Terribly sorry!"), nha->nha_KeyString);
+                        nEasyRequest(nh, "Unknown key name '%s'.", "OK", nha->nha_KeyString);
                     }
                     break;
 
                 case HUA_SOUND:
-                    nPlaySound(nh, nch, nha);
+                    nPlaySound(nh, nha);
                     break;
 
                 case HUA_SHELL:
@@ -7188,17 +7192,15 @@ void nLastActionHero(struct NepHidBase *nh)
                                            TAG_END);
                         if(ioerr)
                         {
-                            nEasyRequest(nh, psdTxt("Could not execute\n'%s'\n(error code %ld).",
-                                         "Offender survived execution of\n'%s'\nwith error code %ld."), PSD_OK_TXT("Get me a shotgun then!"), nha->nha_ExeString, ioerr);
+                            nEasyRequest(nh, "Could not execute\n'%s'\n(error code %ld).", "OK", nha->nha_ExeString, ioerr);
                         }
                         if((!nha->nha_ShellAsync) || ioerr)
                         {
                             Close(fhandle);
                         }
                     } else {
-                        nEasyRequest(nh, psdTxt("'%s'\nis not a usable console window specification.",
-                                       "Do you really think\n'%s'\nis a nice and witty\nconsole window? Well, it's not!"),
-                                       PSD_OK_TXT("I'll use that string to hang myself!"), nch->nch_CDC->cdc_ShellCon);
+                        nEasyRequest(nh, "'%s'\nis not a usable console window specification.",
+                                       "OK", nch->nch_CDC->cdc_ShellCon);
                     }
                     break;
                 }
@@ -7287,13 +7289,10 @@ void nLastActionHero(struct NepHidBase *nh)
         sigs = Wait(sigmask);
     } while(!(sigs & SIGBREAKF_CTRL_C));
 }
-#undef ps
 /* \\\ */
 
 /* /// "nLoadSound()" */
-/* nch is threaded in only to give psdTxt() a poseidon base, as above */
-#define ps nch->nch_Base
-struct NepHidSound * nLoadSound(struct NepHidBase *nh, struct NepClassHid *nch, STRPTR name)
+struct NepHidSound * nLoadSound(struct NepHidBase *nh, STRPTR name)
 {
     struct NepHidSound *nhs;
     if((nhs = AllocVec(sizeof(struct NepHidSound), MEMF_PUBLIC|MEMF_CLEAR)))
@@ -7309,9 +7308,8 @@ struct NepHidSound * nLoadSound(struct NepHidBase *nh, struct NepClassHid *nch, 
                                             TAG_END);
             if(!nhs->nhs_DTHandle)
             {
-                nEasyRequest(nh, psdTxt("Could not load sound file '%s'.",
-                                    "Does '%s' make a sound\nin the woods, when it was chopped\nbut nobody was looking at it?"),
-                                    PSD_OK_TXT("No! Couldn't load it!"), name);
+                nEasyRequest(nh, "Could not load sound file '%s'.",
+                                    "OK", name);
             }
             return(nhs);
         }
@@ -7322,7 +7320,7 @@ struct NepHidSound * nLoadSound(struct NepHidBase *nh, struct NepClassHid *nch, 
 /* \\\ */
 
 /* /// "nPlaySound()" */
-BOOL nPlaySound(struct NepHidBase *nh, struct NepClassHid *nch, struct NepHidAction *nha)
+BOOL nPlaySound(struct NepHidBase *nh, struct NepHidAction *nha)
 {
     struct NepHidSound *nhs;
     struct dtTrigger playmsg;
@@ -7333,7 +7331,7 @@ BOOL nPlaySound(struct NepHidBase *nh, struct NepClassHid *nch, struct NepHidAct
     nhs = (struct NepHidSound *) FindName(&nh->nh_Sounds, nha->nha_SoundFile);
     if(!nhs)
     {
-        nhs = nLoadSound(nh, nch, nha->nha_SoundFile);
+        nhs = nLoadSound(nh, nha->nha_SoundFile);
     }
     if(!nhs)
     {
@@ -7354,7 +7352,6 @@ BOOL nPlaySound(struct NepHidBase *nh, struct NepClassHid *nch, struct NepHidAct
     DoMethodA(nhs->nhs_DTHandle, (Msg) &playmsg);
     return(TRUE);
 }
-#undef ps
 /* \\\ */
 
 /* /// "nFreeSound()" */

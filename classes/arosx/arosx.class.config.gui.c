@@ -71,17 +71,17 @@ void nGUITask()
 
         if((IntuitionBase = OpenLibrary("intuition.library", 39)) && (MUIMasterBase = OpenLibrary(MUIMASTER_NAME, MUIMASTER_VMIN)))
         {
-            if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+            if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
             {
 
                 gui->App = ApplicationObject,
                 MUIA_Application_Title      , (IPTR)libname,
                 MUIA_Application_Version    , (IPTR)VERSION_STRING,
-                MUIA_Application_Copyright  , (IPTR)"©2018-2019 The AROS Development Team",
+                MUIA_Application_Copyright  , (IPTR)"(C) 2018-2019 The AROS Development Team",
                 MUIA_Application_Author     , (IPTR)"The AROS Development Team",
-                MUIA_Application_Description, (IPTR)"Settings for the arosx.class",
+                MUIA_Application_Description, (IPTR)"Settings for the " CLASS_NAME,
                 MUIA_Application_Base       , (IPTR)"AROSX",
-                MUIA_Application_HelpFile   , (IPTR)"HELP:Poseidon.guide",
+                MUIA_Application_HelpFile   , (IPTR)"HELP:Neptune.guide",
                 MUIA_Application_Menustrip  , (IPTR)MenustripObject,
                     Child, (IPTR)MenuObjectT((IPTR)"Project"),
                         Child, (IPTR)(gui->AboutMI = MenuitemObject,
@@ -333,7 +333,7 @@ void nGUITask()
                             switch(retid)
                             {
                                 case ID_ABOUT:
-                                    MUI_RequestA(gui->App, gui->MainWindow, 0, NULL, PSD_OK_TXT("Fabulous!"), VERSION_STRING, NULL);
+                                    NEP_CLASS_ABOUT(gui->App, gui->MainWindow);
                                     break;
                             }
                             if(retid == MUIV_Application_ReturnID_Quit)

@@ -26,6 +26,11 @@ int libInit(struct NepEthBase * nh)
     struct NepClassEth *ncp;
     struct NepEthBase *ret = NULL;
 
+    if(nDevNameTaken(DEVNAME))
+    {
+        return FALSE;
+    }
+
     KPRINTF(10, ("libInit nh: 0x%08lx SysBase: 0x%08lx\n", nh, EXEC_BASE_NAME));
 
     nh->nh_UtilityBase = OpenLibrary("utility.library", 39);
@@ -92,7 +97,7 @@ int libExpunge(struct NepEthBase * nh)
         nh->nh_DevBase->np_Library.lib_OpenCnt--;
         RemDevice((struct Device *) nh->nh_DevBase);
 
-        KPRINTF(5, ("libExpunge: Unloading done! rndis.class expunged!\n\n"));
+        KPRINTF(5, ("libExpunge: Unloading done! rndis.usbclass expunged!\n\n"));
     } else {
         KPRINTF(5, ("libExpunge: Could not expunge, LIBF_DELEXP set!\n"));
         return(FALSE);
@@ -110,76 +115,48 @@ int libExpunge(struct NepEthBase * nh)
  * ***********************************************************************
  */
 
-struct AutoBindData
-{
-    UWORD abd_VendID;
-    UWORD abd_ProdID;
-};
-
-
-static const struct AutoBindData ClassBinds[] =
-{
-    { 0x0bb4, 0x0ffe },      // HTC , Android phone
-    //{ 0x12d1, 0x1039 },   // Huawei u8800
-    { 0, 0 }
-};
-
-/* /// "usbAttemptDeviceBinding()" */
-struct NepClassEth * usbAttemptDeviceBinding(struct NepEthBase *nh, struct PsdDevice *pd)
+/* /// "usbAttemptInterfaceBinding()" */
+struct NepClassEth * usbAttemptInterfaceBinding(struct NepEthBase *nh, struct PsdInterface *pif)
 {
     struct Library *ps;
-    const struct AutoBindData *abd = ClassBinds;
-    struct PsdInterface *pif;
-    IPTR prodid;
-    IPTR vendid;
-    IPTR ifclass;
-    IPTR subclass;
-    IPTR proto;
+    IPTR ifclass = 0;
+    IPTR subclass = 0;
+    IPTR proto = 0;
 
-    KPRINTF(1, ("nepEthAttemptDeviceBinding(%08lx)\n", pd));
+    KPRINTF(1, ("nepEthAttemptInterfaceBinding(%08lx)\n", pif));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
-        psdGetAttrs(PGA_DEVICE, pd,
-                    DA_VendorID, &vendid,
-                    DA_ProductID, &prodid,
-                    TAG_END);
+        psdGetAttrs(PGA_INTERFACE, pif,
+                    IFA_Class, &ifclass,
+                    IFA_SubClass, &subclass,
+                    IFA_Protocol, &proto,
+                    TAG_DONE);
+        CloseLibrary(ps);
 
-        if( (pif = psdFindInterface(pd, NULL,TAG_END)) ){
-            psdGetAttrs(PGA_INTERFACE, pif,
-                        IFA_Class, &ifclass,
-                        IFA_SubClass, &subclass,
-                        IFA_Protocol, &proto,
-                        TAG_DONE);
-
-            if (ifclass == 224 &&  // WIRELESS
-                subclass == 1 &&   // RF
-                proto == 3)        // RNDIS
-            {
-                CloseLibrary(ps);
-                return(usbForceDeviceBinding(nh, pd));
-            }
-        }
-
-        while(abd->abd_VendID)
+        /* RNDIS control interface - two encodings seen in the wild:
+         *  - CDC-ACM RNDIS: class 2 (Comm) / subclass 2 (ACM) / proto 255 (RNDIS)
+         *    (Microsoft/Linux g_ether RNDIS, e.g. the Sipeed NanoKVM gadget), or
+         *  - Wireless RNDIS: class 224 (Wireless) / subclass 1 (RF) / proto 3.
+         * The paired CDC-Data interface (class 10) carries the bulk endpoints and is
+         * located by nEthTask (constrained to class 10 so a composite device's mass
+         * storage bulk interface is not mistaken for it). */
+        if(((ifclass == 2)   && (subclass == 2) && (proto == 255)) ||
+           ((ifclass == 224) && (subclass == 1) && (proto == 3)))
         {
-            if((vendid == abd->abd_VendID) && (prodid == abd->abd_ProdID))
-            {
-                CloseLibrary(ps);
-                return(usbForceDeviceBinding(nh, pd));
-            }
-            abd++;
+            return(usbForceInterfaceBinding(nh, pif));
         }
-
     }
     return(NULL);
 }
 /* \\\ */
 
-/* /// "usbForceDeviceBinding()" */
-struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevice *pd)
+/* /// "usbForceInterfaceBinding()" */
+struct NepClassEth * usbForceInterfaceBinding(struct NepEthBase *nh, struct PsdInterface *pif)
 {
     struct Library *ps;
+    struct PsdConfig *pc = NULL;
+    struct PsdDevice *pd = NULL;
     struct NepClassEth *ncp;
     struct NepClassEth *tmpncp;
     struct ClsDevCfg *cdc;
@@ -191,10 +168,19 @@ struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevi
     BOOL  unitfound;
     UBYTE buf[64];
 
-    KPRINTF(1, ("nepEthForceDeviceBinding(%08lx)\n", pd));
+    KPRINTF(1, ("nepEthForceInterfaceBinding(%08lx)\n", pif));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
+        /* Resolve the parent device from the (control) interface we were handed. */
+        psdGetAttrs(PGA_INTERFACE, pif, IFA_Config, &pc, TAG_END);
+        if(pc)
+            psdGetAttrs(PGA_CONFIG, pc, CA_Device, &pd, TAG_END);
+        if(!pd)
+        {
+            CloseLibrary(ps);
+            return(NULL);
+        }
         psdGetAttrs(PGA_DEVICE, pd,
                     DA_ProductID, &prodid,
                     DA_VendorID, &vendid,
@@ -219,7 +205,7 @@ struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevi
         if(!unitfound)
         {
             /* as units are freed in the expunge-vector, the memory is
-               outside the scope of the poseidon library */
+               outside the scope of neptune.library */
             if(!(ncp = AllocVec(sizeof(struct NepClassEth), MEMF_PUBLIC|MEMF_CLEAR)))
             {
                 Permit();
@@ -272,7 +258,7 @@ struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevi
         ncp->ncp_UnitNo = unitno;
         Permit();
 
-        psdSafeRawDoFmt(buf, 64, "rndis.class<%08lx>", ncp);
+        psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx>", ncp);
         ncp->ncp_ReadySignal = SIGB_SINGLE;
         ncp->ncp_ReadySigTask = FindTask(NULL);
         SetSignal(0, SIGF_SINGLE);
@@ -284,7 +270,7 @@ struct NepClassEth * usbForceDeviceBinding(struct NepEthBase *nh, struct PsdDevi
                 ncp->ncp_ReadySigTask = NULL;
                 //FreeSignal(ncp->ncp_ReadySignal);
                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               PSD_BOUND_TXT("Mr. Data linked '%s' to %s unit %ld!"),
+                               NEP_BOUND_TXT,
                                devname, nh->nh_DevBase->np_Library.lib_Node.ln_Name,
                                ncp->ncp_UnitNo);
 
@@ -313,7 +299,7 @@ void usbReleaseDeviceBinding(struct NepEthBase *nh, struct NepClassEth *ncp)
     STRPTR devname;
     KPRINTF(1, ("nepEthReleaseDeviceBinding(%08lx)\n", ncp));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         ncp->ncp_ReadySignal = SIGB_SINGLE;
@@ -330,7 +316,7 @@ void usbReleaseDeviceBinding(struct NepEthBase *nh, struct NepClassEth *ncp)
         //FreeSignal(ncp->ncp_ReadySignal);
         psdGetAttrs(PGA_DEVICE, ncp->ncp_Device, DA_ProductName, &devname, TAG_END);
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("Shrinkwrapped and wasted '%s'."),
+                       NEP_RELEASED_TXT,
                        devname);
         /*psdFreeVec(ncp);*/
         CloseLibrary(ps);
@@ -406,13 +392,18 @@ IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struc
     KPRINTF(10, ("Do Method %ld\n", methodid));
     switch(methodid)
     {
-        case UCM_AttemptDeviceBinding:
-            return((IPTR) usbAttemptDeviceBinding(nh, (struct PsdDevice *) methoddata[0]));
+        /* INTERFACE-level binding (not device-level): RNDIS gadgets are usually
+         * COMPOSITE (the Sipeed NanoKVM presents RNDIS control+data alongside HID
+         * keyboard/mouse + mass storage on ONE device). Claiming the whole device
+         * would steal the HID/storage from their classes; we claim only the RNDIS
+         * control interface (and use its paired CDC-Data interface). Mirrors cdcacm. */
+        case UCM_AttemptInterfaceBinding:
+            return((IPTR) usbAttemptInterfaceBinding(nh, (struct PsdInterface *) methoddata[0]));
 
-        case UCM_ForceDeviceBinding:
-            return((IPTR) usbForceDeviceBinding(nh, (struct PsdDevice *) methoddata[0]));
+        case UCM_ForceInterfaceBinding:
+            return((IPTR) usbForceInterfaceBinding(nh, (struct PsdInterface *) methoddata[0]));
 
-        case UCM_ReleaseDeviceBinding:
+        case UCM_ReleaseInterfaceBinding:
             usbReleaseDeviceBinding(nh, (struct NepClassEth *) methoddata[0]);
             return(TRUE);
 
@@ -542,7 +533,7 @@ void nEthTask()
                                 if(errcount > 20)
                                 {
                                     psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
-                                                   PSD_GIVEUP_TXT);
+                                                   NEP_GIVEUP_TXT);
                                     Signal(ncp->ncp_Task, SIGBREAKF_CTRL_C);
                                 }
                             }
@@ -615,7 +606,7 @@ struct NepClassEth * nAllocEth(void)
     do
     {
         ncp = thistask->tc_UserData;
-        if(!(ncp->ncp_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+        if(!(ncp->ncp_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
         {
             Alert(AG_OpenLib);
             break;
@@ -624,7 +615,11 @@ struct NepClassEth * nAllocEth(void)
         ncp->ncp_Interface = NULL;
         do
         {
+            /* The RNDIS data interface is CDC-Data (class 10). Constrain the search
+             * to it so a COMPOSITE device's other bulk interface (e.g. the NanoKVM's
+             * Mass Storage, class 8) is never mistaken for the ethernet data pipe. */
             ncp->ncp_Interface = psdFindInterface(ncp->ncp_Device, ncp->ncp_Interface,
+                                               IFA_Class, 10,   /* USB CDC Data */
                                                TAG_END);
             if(!ncp->ncp_Interface)
             {
@@ -793,17 +788,6 @@ void nDoEvent(struct NepClassEth *ncp, ULONG events)
 /* \\\ */
 
 /* /// "support routines" */
-static
-inline void *callcopy(void *routine,
-                      void *from,
-                      void *to,
-                      ULONG len)
-{
-  void * (*call) (APTR, APTR, ULONG) = routine;
-
-  return (*call) (from, to, len);
-}
-
 #define callfilter CallHookPkt
 /* \\\ */
 
@@ -854,7 +838,7 @@ BOOL nWritePacket(struct NepClassEth *ncp, struct IOSana2Req *ioreq)
 
 
     /* Dma not available, fallback to regular copy */
-    if(callcopy(bufman->bm_CopyFromBuf, copydest, ioreq->ios2_Data, ioreq->ios2_DataLength) == NULL)
+    if(!nCallS2Copy(bufman->bm_CopyFromBuf, copydest, ioreq->ios2_Data, ioreq->ios2_DataLength))
     {
         KPRINTF(10, ("writepacket: copyfrom returned failure!\n"));
 
@@ -867,6 +851,7 @@ BOOL nWritePacket(struct NepClassEth *ncp, struct IOSana2Req *ioreq)
         ioreq->ios2_DataLength   = 0;
         ioreq->ios2_Req.io_Error = S2ERR_NO_RESOURCES;
         ioreq->ios2_WireError    = S2WERR_BUFF_ERROR;
+        ReplyMsg((struct Message *) ioreq);
         return FALSE;
     }
 
@@ -964,8 +949,8 @@ UWORD nReadIOReq(struct NepClassEth *ncp, struct EtherPacketHeader *eph, UWORD d
     }
 
     /* Finally copy the packet data! */
-    if(callcopy(((struct BufMan *) ioreq->ios2_BufferManagement)->bm_CopyToBuf,
-               ioreq->ios2_Data, copyfrom, ioreq->ios2_DataLength))
+    if(nCallS2Copy(((struct BufMan *) ioreq->ios2_BufferManagement)->bm_CopyToBuf,
+                   ioreq->ios2_Data, copyfrom, ioreq->ios2_DataLength))
     {
         DB(
         KPRINTF(5, ("readioreq: copytobuffed packet ior 0x%08lx, %04lx%08lx < %04lx%08lx, type %lu, %lu bytes, %s%s%s\n",

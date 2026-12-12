@@ -1,10 +1,16 @@
-#ifndef POSEIDON_AROS_COMPAT_H
-#define POSEIDON_AROS_COMPAT_H
+#ifndef NEPTUNE_AROS_COMPAT_H
+#define NEPTUNE_AROS_COMPAT_H
 /*
- * Minimal AROS-compatibility shim for building the Poseidon stack against the
+ * Minimal AROS-compatibility shim for building the Neptune stack against the
  * AmigaOS NDK with bebbo gcc (freestanding, no amiga.lib).  Force-included into
  * every TU (see CMake).
  */
+
+/* add_compile_options() applies to ASM as well as C, so this header reaches every .S in
+ * the tree too -- where the assembler would try to parse <exec/types.h>'s typedefs and
+ * fail on each one.  Nothing below means anything to the assembler, so make the whole
+ * header inert there. */
+#ifndef __ASSEMBLER__
 
 #include <exec/types.h>
 
@@ -64,12 +70,6 @@ static inline int strnicmp(const char *a, const char *b, ULONG n)
 #define AROS_WORSTALIGN 8       /* worst-case data alignment for the mem pool */
 #define AROS_STACKSIZE  16384   /* default stack for shell commands launched by a class */
 
-/* AROS-only CreatePool flag for semaphore-protected pools. AmigaOS pools aren't
-   intrinsically MT-safe; Poseidon does its own locking, so this is a no-op. */
-#ifndef MEMF_SEM_PROTECTED
-#define MEMF_SEM_PROTECTED 0
-#endif
-
 /* --- AROS list-iteration macros --- */
 #ifndef ForeachNode
 #define ForeachNode(list, node) \
@@ -103,4 +103,6 @@ static inline int strnicmp(const char *a, const char *b, ULONG n)
     ((struct List *)(_l))->lh_TailPred = (struct Node *)&((struct List *)(_l))->lh_Head ))
 #endif
 
-#endif /* POSEIDON_AROS_COMPAT_H */
+#endif /* !__ASSEMBLER__ */
+
+#endif /* NEPTUNE_AROS_COMPAT_H */

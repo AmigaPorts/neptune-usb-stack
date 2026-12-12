@@ -1,8 +1,8 @@
 /*
  *----------------------------------------------------------------------------
- *                         serialpl2303 class for poseidon
+ *                         serialpl2303 class for Neptune
  *----------------------------------------------------------------------------
- *                   By Chris Hodges <chrisly@platon42.de>
+ * Based on the Poseidon serialpl2303 class by Chris Hodges <chrisly@platon42.de>.
  */
 
 #include "debug.h"
@@ -43,6 +43,11 @@ int libInit(struct NepSerialBase * nh)
 {
     struct NepSerialBase *ret = NULL;
     
+    if(nDevNameTaken(DEVNAME))
+    {
+        return FALSE;
+    }
+
     KPRINTF(10, ("libInit nh: 0x%08lx SysBase: 0x%08lx\n", nh, EXEC_BASE_NAME));
 
     nh->nh_UtilityBase = OpenLibrary("utility.library", 39);
@@ -100,7 +105,7 @@ int libExpunge(struct NepSerialBase * nh)
         nh->nh_DevBase->np_Library.lib_OpenCnt--;
         RemDevice((struct Device *) nh->nh_DevBase);
 
-        KPRINTF(5, ("libExpunge: Unloading done! serialpl2303.class expunged!\n\n"));
+        KPRINTF(5, ("libExpunge: Unloading done! serialpl2303.usbclass expunged!\n\n"));
     } else {
         KPRINTF(5, ("libExpunge: Could not expunge, LIBF_DELEXP set!\n"));
         return(FALSE);
@@ -178,7 +183,7 @@ struct NepClassSerial * usbAttemptDeviceBinding(struct NepSerialBase *nh, struct
     IPTR vendid;
 
     KPRINTF(1, ("nepSerialAttemptDeviceBinding(%08lx)\n", pd));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_DEVICE, pd,
                     DA_VendorID, &vendid,
@@ -212,7 +217,7 @@ struct NepClassSerial * usbForceDeviceBinding(struct NepSerialBase *nh, struct P
     struct Task *tmptask;
 
     KPRINTF(1, ("nepSerialForceDeviceBinding(%08lx)\n", pd));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         psdGetAttrs(PGA_DEVICE, pd,
                     DA_ProductID, &prodid,
@@ -248,7 +253,7 @@ struct NepClassSerial * usbForceDeviceBinding(struct NepSerialBase *nh, struct P
         if(!unitfound)
         {
             /* as units are freed in the expunge-vector, the memory is
-               outside the scope of the poseidon library */
+               outside the scope of neptune.library */
             if(!(ncp = AllocVec(sizeof(struct NepClassSerial), MEMF_PUBLIC|MEMF_CLEAR)))
             {
                 Permit();
@@ -268,7 +273,7 @@ struct NepClassSerial * usbForceDeviceBinding(struct NepSerialBase *nh, struct P
         ncp->ncp_UnitVendorID = vendid;
         Permit();
 
-        psdSafeRawDoFmt(buf, 64, "serialpl2303.class<%08lx>", ncp);
+        psdSafeRawDoFmt(buf, 64, CLASS_NAME "<%08lx>", ncp);
         ncp->ncp_ReadySignal = SIGB_SINGLE;
         ncp->ncp_ReadySigTask = FindTask(NULL);
         SetSignal(0, SIGF_SINGLE);
@@ -280,7 +285,7 @@ struct NepClassSerial * usbForceDeviceBinding(struct NepSerialBase *nh, struct P
                 ncp->ncp_ReadySigTask = NULL;
                 //FreeSignal(ncp->ncp_ReadySignal);
                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               PSD_BOUND_TXT("Another serial killer '%s' at %s unit %ld!"),
+                               NEP_BOUND_TXT,
                                devname, nh->nh_DevBase->np_Library.lib_Node.ln_Name,
                                ncp->ncp_UnitNo);
 
@@ -308,7 +313,7 @@ void usbReleaseDeviceBinding(struct NepSerialBase *nh, struct NepClassSerial *nc
     STRPTR devname;
 
     KPRINTF(1, ("nepSerialReleaseDeviceBinding(%08lx)\n", ncp));
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
     {
         Forbid();
         ncp->ncp_ReadySignal = SIGB_SINGLE;
@@ -325,7 +330,7 @@ void usbReleaseDeviceBinding(struct NepSerialBase *nh, struct NepClassSerial *nc
         //FreeSignal(ncp->ncp_ReadySignal);
         psdGetAttrs(PGA_DEVICE, ncp->ncp_Device, DA_ProductName, &devname, TAG_END);
         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                       PSD_RELEASED_TXT("Lost the wire on '%s'."),
+                       NEP_RELEASED_TXT,
                        devname);
         /*psdFreeVec(ncp);*/
         CloseLibrary(ps);
@@ -596,18 +601,14 @@ void nSerialTask()
         /* HX Chipset speciality: clear endpoint stalls */
         if(!ncp->ncp_HXChipset)
         {
-            psdPipeSetup(ncp->ncp_EP0Pipe, URTF_STANDARD|URTF_ENDPOINT,
-                         USR_CLEAR_FEATURE, UFS_ENDPOINT_HALT, (ULONG) ncp->ncp_EPInNum|URTF_IN);
-            ioerr = psdDoPipe(ncp->ncp_EP0Pipe, NULL, 0);
+            ioerr = psdClearEndpointHalt(ncp->ncp_EP0Pipe, (ULONG) ncp->ncp_EPInNum|URTF_IN);
             if(ioerr)
             {
                 psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
                                "CLEAR_ENDPOINT_HALT %ld failed: %s (%ld)",
                                ncp->ncp_EPInNum, psdNumToStr(NTS_IOERR, ioerr, "unknown"), ioerr);
             }
-            psdPipeSetup(ncp->ncp_EP0Pipe, URTF_STANDARD|URTF_ENDPOINT,
-                         USR_CLEAR_FEATURE, UFS_ENDPOINT_HALT, (ULONG) ncp->ncp_EPOutNum);
-            ioerr = psdDoPipe(ncp->ncp_EP0Pipe, NULL, 0);
+            ioerr = psdClearEndpointHalt(ncp->ncp_EP0Pipe, (ULONG) ncp->ncp_EPOutNum);
             if(ioerr)
             {
                 psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
@@ -850,7 +851,7 @@ void nSerialTask()
                     Permit();
                     ioreq->IOSer.io_Actual = psdStreamWrite(ncp->ncp_EPOutStream, ioreq->IOSer.io_Data, ioreq->IOSer.io_Length);
                     ncp->ncp_WritePending = NULL;
-                    ioerr = psdGetStreamError(ncp->ncp_EPInStream);
+                    ioerr = psdGetStreamError(ncp->ncp_EPOutStream);
                     if(ioerr > 0)
                     {
                         ioreq->IOSer.io_Error = SerErr_LineErr;
@@ -916,7 +917,7 @@ struct NepClassSerial * nAllocSerial(void)
     ncp = thistask->tc_UserData;
     do
     {
-        if(!(ncp->ncp_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION)))
+        if(!(ncp->ncp_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION)))
         {
             Alert(AG_OpenLib);
             break;

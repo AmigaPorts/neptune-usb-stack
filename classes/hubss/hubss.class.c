@@ -1,26 +1,27 @@
 /*
     Copyright (C) 2014-2025, The AROS Development Team. All rights reserved.
 
-    Desc: SuperSpeed USB3.0 hub for Poseidon (based upon hub.class.c by Chris Hodges <chrisly@platon42.de>)
+    Desc: SuperSpeed USB3.0 hub class for Neptune, based on the Poseidon hubss class
+          (itself based upon hub.class.c by Chris Hodges <chrisly@platon42.de>)
 */
 
 #include "debug.h"
 
-#include <proto/poseidon.h>
+#include <proto/neptune.h>
 
 #include <devices/usb.h>
 #include <devices/usb_hub.h>
 #include <devices/usbhardware.h>
-#include <libraries/usbclass.h>
+#include <libraries/neptune_class.h>
 
 #include "common.h"
 #include "hubss.class.h"
 
 /* Cross-class dispatch (evicting the USB2 twin of an SS device via the peer
- * hub's class): only the inline LVO macros — the clib prototype (2 args) would
- * clash with our own 3-argument usbDoMethodA export below. USBCLASS_BASE_NAME
+ * hub's class): only the inline LVO macros - the clib prototype (2 args) would
+ * clash with our own 3-argument usbDoMethodA export below. NEPTUNE_CLASS_BASE_NAME
  * defaults to UsbClsBase, a local in nNotifyPeerTwinEvict(). */
-#include <inline/usbclass.h>
+#include <inline/neptune_class.h>
 
 struct NepClassHubSS * usbAttemptDeviceBinding(struct NepHubSSBase *nh, struct PsdDevice *pd);
 struct NepClassHubSS * usbForceDeviceBinding(struct NepHubSSBase * nh, struct PsdDevice *pd);
@@ -83,7 +84,7 @@ struct NepClassHubSS * usbAttemptDeviceBinding(struct NepHubSSBase *nh, struct P
 
     KPRINTF(1, ("%s(0x%08lx)\n", __func__, pd));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION))) {
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION))) {
         psdGetAttrs(PGA_DEVICE, pd, DA_Class, &devclass, DA_IsSuperspeed, &issuperspeed, TAG_DONE);
         CloseLibrary(ps);
 
@@ -104,7 +105,7 @@ struct NepClassHubSS * usbForceDeviceBinding(struct NepHubSSBase * nh, struct Ps
 
     KPRINTF(1, ("%s(0x%08lx)\n", __func__, pd));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION))) {
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION))) {
         psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_DONE);
         if(!devname) devname = hubunknown;
 
@@ -112,7 +113,7 @@ struct NepClassHubSS * usbForceDeviceBinding(struct NepHubSSBase * nh, struct Ps
             nch->nch_HubBase = nh;
             nch->nch_Device = pd;
             nch->nch_Settling = TRUE;
-            psdSafeRawDoFmt(buf, 64, "hubss.class<0x%08lx>", nch);
+            psdSafeRawDoFmt(buf, 64, CLASS_NAME "<0x%08lx>", nch);
 
             nch->nch_ReadySignal = SIGB_SINGLE;
             nch->nch_ReadySigTask = FindTask(NULL);
@@ -124,8 +125,7 @@ struct NepClassHubSS * usbForceDeviceBinding(struct NepHubSSBase * nh, struct Ps
                 if(nch->nch_Task) {
                     nch->nch_ReadySigTask = NULL;
                     //FreeSignal(nch->nch_ReadySignal);
-                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("SuperSpeed hub '%s' configured.",
-                                       "I'm in love with superspeed hub '%s'."), devname);
+                    psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "SuperSpeed hub '%s' configured.", devname);
 
                     Forbid();
                     AddTail(&nh->nh_Bindings, &nch->nch_Node);
@@ -153,7 +153,7 @@ void usbReleaseDeviceBinding(struct NepHubSSBase *nh, struct NepClassHubSS *nch)
 
     KPRINTF(1, ("%s(0x%08lx, 0x%08lx)\n", __func__, nh, nch));
 
-    if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION))) {
+    if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION))) {
 
         Forbid();
         nch->nch_ReadySignal = SIGB_SINGLE;
@@ -172,7 +172,7 @@ void usbReleaseDeviceBinding(struct NepHubSSBase *nh, struct NepClassHubSS *nch)
         //FreeSignal(nch->nch_ReadySignal);
         psdGetAttrs(PGA_DEVICE, nch->nch_Device, DA_ProductName, &devname, TAG_END);
         if(!devname) devname = hubunknown;
-        psdAddErrorMsg(RETURN_OK, (STRPTR) libname, PSD_RELEASED_TXT("Time to get rid of '%s'!"), devname);
+        psdAddErrorMsg(RETURN_OK, (STRPTR) libname, NEP_RELEASED_TXT, devname);
 
         Forbid();
         Remove(&nch->nch_Node);
@@ -246,6 +246,66 @@ LONG (usbSetAttrsA)(ULONG type asm("d0"), APTR usbstruct asm("a0"), struct TagIt
     return(0);
 
 }
+
+/* /// "nHubMethodWait()" */
+/*
+ * Waiting for the hub task to answer a method (see usbDoMethodA()).
+ *
+ * The deadlock this guards against:
+ *
+ *   hub task:    sees a device unplugged, frees it  -> waits for the device's
+ *                class task to end (the class's release does that)
+ *   class task:  is recovering the same device and has just asked the hub
+ *                for a port reset                   -> waits for the hub task
+ *
+ * Neither moves again, and the hub takes no further device.  The way out is
+ * the class task's: its release sends it CTRL-C, so a request that is still
+ * lying in the hub task's port when CTRL-C arrives is taken back, and the
+ * method fails as if the hub had refused it.
+ */
+
+/* Take our request back out of the hub task's port.  FALSE = it is not there
+   any more: the hub task is working on it and will answer. */
+static BOOL nHubMethodTakeBack(struct NepClassHubSS *nch, struct NepHubSSMsg *nhm)
+{
+    struct Node *node;
+    BOOL found = FALSE;
+
+    Forbid();
+    for(node = nch->nch_CtrlMsgPort->mp_MsgList.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        if(node == &nhm->nhm_Msg.mn_Node) {
+            Remove(node);
+            found = TRUE;
+            break;
+        }
+    }
+    Permit();
+    return(found);
+}
+
+/* cancellable: the method may fail anyway, so CTRL-C may end the wait.  The
+   result stays in nhm (0 if the request was taken back). */
+static void nHubMethodWait(struct NepClassHubSS *nch, struct NepHubSSMsg *nhm, BOOL cancellable, struct Library *ps)
+{
+    struct MsgPort *replyport = nhm->nhm_Msg.mn_ReplyPort;
+    ULONG replysig = 1UL<<replyport->mp_SigBit;
+
+    if(cancellable) {
+        /* first wait: for the answer, or for being told to quit */
+        if(psdBorrowLocksWait(nch->nch_Task, replysig | SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C) {
+            /* Wait() consumed the signal; it is the caller's to act on */
+            SetSignal(SIGBREAKF_CTRL_C, SIGBREAKF_CTRL_C);
+            if(nHubMethodTakeBack(nch, nhm)) {
+                return;
+            }
+        }
+    }
+    /* answered already, or the hub task is working on it: wait it out */
+    while(!GetMsg(replyport)) {
+        psdBorrowLocksWait(nch->nch_Task, replysig);
+    }
+}
+/* \\\ */
 
 /* /// "usbDoMethodA()" */
 IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struct NepHubSSBase * nh asm("a6")) {
@@ -330,7 +390,7 @@ IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struc
             nhm.nhm_MethodID = methodid;
             nhm.nhm_Params = methoddata;
 
-            if((ps = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION))) {
+            if((ps = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION))) {
                 if(nch->nch_Task == FindTask(NULL)) {
                     // if we would send the message to ourself, we would deadlock, so handle this directly
                     nHandleHubMethod(nch, &nhm);
@@ -343,9 +403,12 @@ IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struc
                         PutMsg(nch->nch_CtrlMsgPort, &nhm.nhm_Msg);
                         Permit();
 
-                        while(!GetMsg(nhm.nhm_Msg.mn_ReplyPort)) {
-                            psdBorrowLocksWait(nch->nch_Task, 1UL<<nhm.nhm_Msg.mn_ReplyPort->mp_SigBit);
-                        }
+                        /* cancellable: the three a class task asks for about
+                           its own device, all of which may fail anyway */
+                        nHubMethodWait(nch, &nhm,
+                                       (methodid == UCM_HubResetPort) ||
+                                       (methodid == UCM_HubSuspendDevice) ||
+                                       (methodid == UCM_HubResumeDevice), ps);
                     } else {
                         Permit();
                     }
@@ -393,7 +456,7 @@ IPTR (usbDoMethodA)(ULONG methodid asm("d0"), IPTR * methoddata asm("a1"), struc
 /* Find the other half of the same physical USB3 hub: another bound hub device
  * carrying the identical BOS Container ID but the opposite half role (the spec
  * requires both halves to report the same Container ID, and identical port
- * numbering). VID/PID are deliberately not compared — the halves legitimately
+ * numbering). VID/PID are deliberately not compared - the halves legitimately
  * differ.
  * Caller must hold psdLockReadPBase(). */
 struct PsdDevice * nFindPeerHub(struct NepClassHubSS *nch)
@@ -438,7 +501,7 @@ struct PsdDevice * nFindPeerHub(struct NepClassHubSS *nch)
 /* /// "nNotifyPeerTwinEvict()" */
 /* SS half only: after enumerating a child on a port, evict any USB2 twin the
  * companion 2.0 half may have captured on the same physical connector. Sent
- * unconditionally (not only when a twin is visible) — the twin may still be
+ * unconditionally (not only when a twin is visible) - the twin may still be
  * mid-enumeration; the persistent nch_DisablePort bit is what closes that
  * race. Deliberately does not touch PORT_POWER: Vbus is one shared rail per
  * connector, unpowering via the 2.0 half could brown-out the SS link. */
@@ -473,9 +536,9 @@ void nNotifyPeerTwinEvict(struct NepClassHubSS *nch, UWORD port)
 
 /* /// "nPortShadowedByPeer()" */
 /* 2.0 half only: TRUE when the SS half of the same physical hub already has
- * (or is currently enumerating — hub/port attrs are set before reset) a child
+ * (or is currently enumerating - hub/port attrs are set before reset) a child
  * on the same connector. The USB2 presence is then just the twin of the SS
- * device and must not be enumerated. (hubss.class is always the SS half, so
+ * device and must not be enumerated. (hubss.usbclass is always the SS half, so
  * this self-gates to FALSE; kept for clone parity with hub.class.) */
 BOOL nPortShadowedByPeer(struct NepClassHubSS *nch, UWORD port)
 {
@@ -565,16 +628,14 @@ void nHubssTask() {
                 psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
                 if(!devname) devname = devunknown;
                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                               psdTxt("Detected device '%s' at port %ld.",
-                                      "Detected device '%s' at port %ld. I like it."),
+                               "Detected device '%s' at port %ld.",
                                devname, num);
                 count++;
             }
         }
         if(count) {
             psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                           psdTxt("Hub added %ld device(s).",
-                                  "Hub has added %ld device(s). That'll be fun!"),
+                           "Hub added %ld device(s).",
                            count);
         }
         // do a class scan
@@ -620,8 +681,7 @@ void nHubssTask() {
                             psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
                             if(!devname) devname = devunknown;
                             psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                           psdTxt("Removing dead device '%s' at port %ld.",
-                                                  "Zapping device '%s' at port %ld!"),
+                                           "Removing dead device '%s' at port %ld.",
                                            devname, num);
                             psdFreeDevice(pd);
                             psdSendEvent(EHMB_REMDEVICE, pd, NULL);
@@ -643,8 +703,7 @@ void nHubssTask() {
                                 psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
                                 if(!devname) devname = devunknown;
                                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                               psdTxt("Device '%s' returned.",
-                                                      "Device '%s' returned. Happy happy joy joy."),
+                                               "Device '%s' returned.",
                                                devname);
                                 psdHubClassScan(pd);
                             }
@@ -737,7 +796,7 @@ void nHubssTask() {
                                         }
                                     } else {
                                         psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                                       psdTxt("Hub is now self-powered.", "Hub is now self-powered! Yay!"));
+                                                       "Hub is now self-powered.");
                                         if(pc && phw)
                                         {
                                             psdSetAttrs(PGA_CONFIG, pc, CA_SelfPowered, TRUE, TAG_END);
@@ -931,8 +990,7 @@ void nHubssTask() {
                                                 psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
                                                 if(!devname) devname = devunknown;
                                                 psdAddErrorMsg(RETURN_OK, (STRPTR) libname,
-                                                               psdTxt("New device '%s' at port %ld.",
-                                                               "New device '%s' at port %ld. Very nice."),
+                                                               "New device '%s' at port %ld.",
                                                                devname, num);
                                                 psdClassScan();
                                             }
@@ -951,8 +1009,7 @@ void nHubssTask() {
                         if(ioerr != IOERR_ABORTED)
                         {
                             psdAddErrorMsg(RETURN_WARN, (STRPTR) libname,
-                                           psdTxt("Status packet failed: %s (%ld)",
-                                           "Something weird happened to the status packet, it failed: %s (%ld)"),
+                                           "Status packet failed: %s (%ld)",
                                            psdNumToStr(NTS_IOERR, ioerr, "unknown"), ioerr);
                             psdDelayMS(200);
                         }
@@ -969,7 +1026,7 @@ void nHubssTask() {
             psdAbortPipe(nch->nch_EP1Pipe);
             psdWaitPipe(nch->nch_EP1Pipe);
         }
-        psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("Hub task terminated.", "Oh no! I've been shot! Arrggghh..."));
+        psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Hub task terminated.");
         nFreeHub(nch);
     }
 }
@@ -1000,7 +1057,7 @@ struct NepClassHubSS * nAllocHub(void) {
     KPRINTF(1, ("%s()\n", __func__));
 
     do {
-        if(!(nch->nch_Base = OpenLibrary("poseidon.library", POSEIDON_LIB_MIN_VERSION))) {
+        if(!(nch->nch_Base = OpenLibrary(NEPTUNENAME, NEPTUNE_LIB_MIN_VERSION))) {
             Alert(AG_OpenLib);
             break;
         }
@@ -1015,22 +1072,22 @@ struct NepClassHubSS * nAllocHub(void) {
                     DA_ContainerId, &containerid,
                     TAG_END);
 
-        /* hubss.class drives the raw USB3 hub protocol and relies on the HCD
+        /* hubss.usbclass drives the raw USB3 hub protocol and relies on the HCD
            owning device addressing (the context lifecycle ABI).  A SuperSpeed
-           hub only ever enumerates on a context HCD — on the legacy ABI xhci
-           presents a USB 2.0 hub, bound by hub.class — so a non-context HCD
+           hub only ever enumerates on a context HCD - on the legacy ABI xhci
+           presents a USB 2.0 hub, bound by hub.usbclass - so a non-context HCD
            here is a misconfiguration: refuse the binding rather than run blind. */
         psdGetAttrs(PGA_HARDWARE, nch->nch_Hardware,
                     HA_ContextBackend, &ctxhw,
                     TAG_END);
         if(!ctxhw) {
             psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname,
-                           "hubss.class requires a context-ABI HCD; ignoring SuperSpeed hub.");
+                           CLASS_NAME " requires a context-ABI HCD; ignoring SuperSpeed hub.");
             break;
         }
 
         nch->nch_IsRootHub = (parenthub ? FALSE : TRUE);
-        /* USB3 hub pairing: hubss.class only binds superspeed hubs, so this is
+        /* USB3 hub pairing: hubss.usbclass only binds superspeed hubs, so this is
            always the SS half. An all-zero Container ID (counterfeit hubs) keeps
            pairing disabled for this hub. */
         nch->nch_IsSSHalf = (proto == 3) || issuperspeed;
@@ -1055,7 +1112,7 @@ struct NepClassHubSS * nAllocHub(void) {
         nch->nch_EP1 = psdFindEndpoint(nch->nch_Interface, NULL, EA_IsIn, TRUE, EA_TransferType, USEAF_INTERRUPT, TAG_END);
 
         if(!nch->nch_EP1) {
-            psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname, psdTxt("No endpoints defined.", "Ooops!?! No endpoints defined?"));
+            psdAddErrorMsg(RETURN_FAIL, (STRPTR) libname, "No endpoints defined.");
             KPRINTF(1, ("Ooops!?! No Endpoints defined?\n"));
             break;
         }
@@ -1115,6 +1172,13 @@ struct NepClassHubSS * nAllocHub(void) {
                                         nch->nch_NumPorts     = (UWORD)usshd->bNbrPorts;
                                         nch->nch_HubAttr      = (UWORD)AROS_WORD2LE(usshd->wHubCharacteristics);
                                         nch->nch_PwrGoodTime  = (UWORD)usshd->bPwrOn2PwrGood<<1;
+                                        /* An external hub owes a device at least 100ms
+                                           after port power, whatever its descriptor says;
+                                           a root hub is the host controller driver and is
+                                           taken at its word (see hub.usbclass). */
+                                        if(!nch->nch_IsRootHub && (nch->nch_PwrGoodTime < 100)) {
+                                            nch->nch_PwrGoodTime = 100;
+                                        }
                                         nch->nch_HubCurrent   = (UWORD)usshd->bHubContrCurrent;
                                         nch->nch_HubHdrDecLat = (UWORD)usshd->bHubHdrDecLat;
                                         nch->nch_HubDelay     = (UWORD)AROS_WORD2LE(usshd->wHubDelay);
@@ -1132,7 +1196,7 @@ struct NepClassHubSS * nAllocHub(void) {
                                                     TAG_END);
 
                                         if(!nch->nch_IsRootHub) {
-                                            /* USB 3 §10.14.2.9: an SS hub routes nothing downstream
+                                            /* USB 3 section 10.14.2.9: an SS hub routes nothing downstream
                                                until told its tier (the root hub needs no depth). */
                                             UWORD depth = 0;
                                             APTR up = NULL;
@@ -1302,8 +1366,7 @@ void nFreeHub(struct NepClassHubSS *nch) {
             }
             psdGetAttrs(PGA_DEVICE, pd, DA_ProductName, &devname, TAG_END);
             if(!devname) devname = devunknown;
-            psdAddErrorMsg(RETURN_OK, (STRPTR) libname, psdTxt("Hub removal disconnected device '%s' at port %ld.",
-                           "My death killed device '%s' at port %ld!"), devname, num);
+            psdAddErrorMsg(RETURN_OK, (STRPTR) libname, "Hub removal disconnected device '%s' at port %ld.", devname, num);
             KPRINTF(1, ("FreeDevice 0x%08lx\n", pd));
             psdFreeDevice(pd);
             psdSendEvent(EHMB_REMDEVICE, pd, NULL);
